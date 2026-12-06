@@ -37,5 +37,7 @@ esp_err_t stick_s3_board_battery_charging(bool *charging);
 esp_err_t stick_s3_board_usb_powered(bool *usb_powered);
 esp_err_t stick_s3_board_clear_power_irqs(uint8_t *sys_status);
 void stick_s3_board_prepare_deep_sleep(void);
+/* Switches the AW8737 speaker amplifier (PMIC GPIO3). Off at init and before deep sleep. */
+esp_err_t stick_s3_board_speaker_amp(bool on);
 bool stick_s3_front_button_pressed(void);
 bool stick_s3_side_button_pressed(void);

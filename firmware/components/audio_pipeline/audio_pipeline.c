@@ -30,6 +30,9 @@ static const char *TAG = "audio_pipeline";
 #define TX_MAX_RETRIES 50
 #define TX_DRAIN_TIMEOUT_MS 500
 #define TASK_EXIT_WAIT_MS 800
+/* Local capture never drops a frame to make room: the encoder waits this
+ * long for the sink to catch up before a frame counts as dropped. */
+#define LOCAL_ENQUEUE_TIMEOUT_MS 1000
 
 #define AUDIO_TASK_STACK 32768
 /* Encode on the second core when there is one; BLE runs on core 0. */
@@ -54,6 +57,12 @@ static QueueHandle_t s_tx_queue;
 
 /* Per-capture resources: created on start, destroyed on stop. */
 static OpusEncoder *s_opus_encoder;
+
+/* Local capture (sink set) instead of the BLE link. */
+static audio_pipeline_sink_t s_sink;
+static audio_pipeline_done_t s_done;
+static void *s_sink_ctx;
+static audio_pipeline_stats_t s_stats;
 
 static uint32_t now_timestamp_ms(void)
 {
@@ -111,6 +120,20 @@ static void deinit_session_resources(void)
 
 static void enqueue_packet(const audio_packet_t *pkt, uint32_t *dropped)
 {
+    if (s_sink) {
+        /* The END marker must arrive or the tx task never finishes. */
+        const TickType_t wait = pkt->flags == VOICE_BLE_FLAG_END
+                                    ? portMAX_DELAY : pdMS_TO_TICKS(LOCAL_ENQUEUE_TIMEOUT_MS);
+        if (xQueueSend(s_tx_queue, pkt, wait) == pdTRUE) {
+            return;
+        }
+        s_stats.dropped++;
+        if (dropped) {
+            (*dropped)++;
+        }
+        ESP_LOGW(TAG, "local sink too slow, frame seq=%" PRIu32 " dropped", pkt->seq);
+        return;
+    }
     if (xQueueSend(s_tx_queue, pkt, 0) == pdTRUE) {
         return;
     }
@@ -137,17 +160,25 @@ static void audio_task(void *arg)
     while (atomic_load(&s_running)) {
         esp_err_t err = audio_input_read(mono, AUDIO_FRAME_SAMPLES);
         if (err != ESP_OK) {
+            s_stats.read_errors++;
             ESP_LOGW(TAG, "audio read failed: %s", esp_err_to_name(err));
             continue;
         }
         if (!atomic_load(&s_running)) {
             break;
         }
+        for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
+            const uint32_t level = mono[i] < 0 ? (uint32_t)(-(int32_t)mono[i]) : (uint32_t)mono[i];
+            if (level > s_stats.peak) {
+                s_stats.peak = level;
+            }
+        }
 
         const uint32_t ts_ms = now_timestamp_ms();
         opus_int32 encoded = opus_encode(s_opus_encoder, mono, AUDIO_FRAME_SAMPLES,
                                          opus_buf, sizeof(opus_buf));
         if (encoded < 0) {
+            s_stats.encode_errors++;
             ESP_LOGE(TAG, "opus encode failed: %d", (int)encoded);
             continue;
         }
@@ -199,6 +230,61 @@ static bool send_packet_with_retry(const audio_packet_t *pkt, TickType_t deadlin
     }
 }
 
+static void finish_capture_task(void)
+{
+    while (s_audio_task != NULL) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    deinit_session_resources();
+}
+
+/* Local capture: every packet to the sink, in order, no deadline. */
+static void local_tx_task(void *arg)
+{
+    (void)arg;
+    audio_packet_t pkt;
+    uint32_t start_ms = 0;
+
+    while (true) {
+        if (xQueueReceive(s_tx_queue, &pkt, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const audio_pipeline_packet_t out = {
+            .stream_id = pkt.stream_id,
+            .seq = pkt.seq,
+            .timestamp_ms = pkt.timestamp_ms,
+            .flags = pkt.flags,
+            .len = pkt.len,
+            .data = pkt.len ? pkt.data : NULL,
+        };
+        if (pkt.flags == VOICE_BLE_FLAG_START) {
+            start_ms = pkt.timestamp_ms;
+        } else if (pkt.len) {
+            s_stats.packets++;
+            s_stats.bytes += pkt.len;
+        }
+        if (s_sink(&out, s_sink_ctx) != ESP_OK) {
+            s_stats.sink_errors++;
+        }
+        if (pkt.flags == VOICE_BLE_FLAG_END && pkt.len == 0) {
+            s_stats.duration_ms = pkt.timestamp_ms - start_ms;
+            break;
+        }
+    }
+
+    finish_capture_task();
+    const audio_pipeline_stats_t stats = s_stats;
+    const audio_pipeline_done_t done = s_done;
+    void *ctx = s_sink_ctx;
+    ESP_LOGI(TAG, "local capture exit: packets=%" PRIu32 " bytes=%" PRIu32 " dropped=%" PRIu32,
+             stats.packets, stats.bytes, stats.dropped);
+    s_tx_task = NULL;
+    if (done) {
+        done(&stats, ctx);
+    }
+    vTaskDelete(NULL);
+}
+
 static void tx_task(void *arg)
 {
     (void)arg;
@@ -241,10 +327,7 @@ static void tx_task(void *arg)
 
     ESP_LOGI(TAG, "tx task exit: sent=%" PRIu32 " dropped=%" PRIu32, sent, tx_dropped);
 
-    while (s_audio_task != NULL) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    deinit_session_resources();
+    finish_capture_task();
     s_tx_task = NULL;
     vTaskDelete(NULL);
 }
@@ -263,14 +346,15 @@ esp_err_t audio_pipeline_init(void)
     return ESP_OK;
 }
 
-esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
+static esp_err_t start_capture(uint16_t stream_id, uint32_t initial_seq,
+                               audio_pipeline_sink_t sink, audio_pipeline_done_t done, void *ctx)
 {
-    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "not initialized");
-    if (atomic_load(&s_running)) {
-        return ESP_OK;
-    }
     ESP_RETURN_ON_ERROR(wait_for_tasks_to_exit(pdMS_TO_TICKS(TASK_EXIT_WAIT_MS)),
                         TAG, "wait previous capture exit");
+    s_sink = sink;
+    s_done = done;
+    s_sink_ctx = ctx;
+    memset(&s_stats, 0, sizeof(s_stats));
 
     ESP_RETURN_ON_ERROR(audio_input_open(), TAG, "audio input open");
     esp_err_t err = init_opus();
@@ -296,7 +380,7 @@ esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
     };
     (void)xQueueSend(s_tx_queue, &start_pkt, 0);
 
-    BaseType_t ok = xTaskCreatePinnedToCore(tx_task, "audio_tx", 4096,
+    BaseType_t ok = xTaskCreatePinnedToCore(sink ? local_tx_task : tx_task, "audio_tx", 4096,
                                             NULL, 6, &s_tx_task, 0);
     if (ok != pdPASS) {
         atomic_store(&s_running, false);
@@ -322,8 +406,26 @@ esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "start stream=%u seq=%" PRIu32, stream_id, initial_seq);
+    ESP_LOGI(TAG, "start %s stream=%u seq=%" PRIu32, sink ? "local" : "host", stream_id, initial_seq);
     return ESP_OK;
+}
+
+esp_err_t audio_pipeline_start(uint16_t stream_id, uint32_t initial_seq)
+{
+    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "not initialized");
+    if (atomic_load(&s_running)) {
+        return ESP_OK;
+    }
+    return start_capture(stream_id, initial_seq, NULL, NULL, NULL);
+}
+
+esp_err_t audio_pipeline_start_local(uint16_t stream_id, audio_pipeline_sink_t sink,
+                                     audio_pipeline_done_t done, void *ctx)
+{
+    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "not initialized");
+    ESP_RETURN_ON_FALSE(sink != NULL, ESP_ERR_INVALID_ARG, TAG, "sink required");
+    ESP_RETURN_ON_FALSE(!atomic_load(&s_running), ESP_ERR_INVALID_STATE, TAG, "capture running");
+    return start_capture(stream_id, 0, sink, done, ctx);
 }
 
 esp_err_t audio_pipeline_stop(bool wait_for_exit)

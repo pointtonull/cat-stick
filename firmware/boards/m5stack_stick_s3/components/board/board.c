@@ -157,6 +157,7 @@ es8311_input_board_t board_es8311_input_config(void)
             .din = STICK_S3_PIN_ES8311_DOUT,
         },
         .gain_db = 36.0f,
+        .speaker_enable = stick_s3_board_speaker_amp,
     };
 }
 

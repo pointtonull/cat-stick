@@ -219,6 +219,9 @@ static void init_pmic(uint8_t device_id)
 
 esp_err_t stick_s3_board_init(void)
 {
+    if (!s_pmic_lock) {
+        s_pmic_lock = xSemaphoreCreateMutexStatic(&s_pmic_lock_buf);
+    }
     uint8_t device_id = 0;
     esp_err_t err = init_i2c(&device_id);
     if (err != ESP_OK) {
