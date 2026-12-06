@@ -1,3 +1,5 @@
 .cache/
 build-*/
 dependencies.lock.*
+# Fork: pin the StickS3's managed components (the lock of the build that matched 0.6.4).
+!dependencies.lock.m5stack_stick_s3
