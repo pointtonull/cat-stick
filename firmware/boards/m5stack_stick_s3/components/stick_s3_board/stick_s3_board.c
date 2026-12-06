@@ -5,11 +5,17 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "stick_s3_board";
 static i2c_master_bus_handle_t s_i2c_bus;
 static i2c_master_dev_handle_t s_pmic_dev;
+/* Serialises read-modify-write of PMIC registers shared by several pins (the
+ * speaker amplifier is switched from the sound task, the power rail from the
+ * app task). */
+static SemaphoreHandle_t s_pmic_lock;
+static StaticSemaphore_t s_pmic_lock_buf;
 
 #define STICK_S3_I2C_FREQ_HZ 100000
 #define M5PM1_PROBE_ATTEMPTS 3
@@ -38,6 +44,11 @@ static i2c_master_dev_handle_t s_pmic_dev;
 #define M5PM1_PWR_CFG_LED_CTRL BIT(4)
 #define M5PM1_HOLD_CFG_LDO_HOLD BIT(5)
 #define M5PM1_GPIO2_L3B_POWER_EN BIT(2)
+/* PMIC GPIO3 switches the AW8737 speaker amplifier, high = on (M5Unified's
+ * StickS3 speaker callback; xiaozhi-esp32's StickS3 board, "PA control via
+ * PM1_G3"). The PMIC keeps its pin state across ESP32 resets. */
+#define M5PM1_GPIO3_SPEAKER_AMP_EN BIT(3)
+#define M5PM1_SPEAKER_AMP_PIN 3
 #define M5PM1_GPIO_FUNC_MASK(pin) (0x03 << ((pin) * 2))
 #define M5PM1_GPIO_FUNC_GPIO(pin) (0x00 << ((pin) * 2))
 #define M5PM1_GPIO_FUNC_IRQ(pin)  (0x01 << ((pin) * 2))
@@ -67,15 +78,20 @@ static esp_err_t pmic_write_reg(uint8_t reg, uint8_t value)
 
 static esp_err_t pmic_update_reg(uint8_t reg, uint8_t clear_mask, uint8_t set_mask)
 {
+    if (s_pmic_lock) {
+        xSemaphoreTake(s_pmic_lock, portMAX_DELAY);
+    }
     uint8_t value = 0;
     esp_err_t err = pmic_read_reg(reg, &value);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        value &= ~clear_mask;
+        value |= set_mask;
+        err = pmic_write_reg(reg, value);
     }
-
-    value &= ~clear_mask;
-    value |= set_mask;
-    return pmic_write_reg(reg, value);
+    if (s_pmic_lock) {
+        xSemaphoreGive(s_pmic_lock);
+    }
+    return err;
 }
 
 static esp_err_t pmic_clear_irq_reg(uint8_t reg, uint8_t *status)
@@ -186,6 +202,16 @@ static void init_pmic(uint8_t device_id)
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_FUNC0,
                                                   M5PM1_GPIO_FUNC_MASK(1),
                                                   M5PM1_GPIO_FUNC_IRQ(1)));
+    /* Speaker amplifier: plain GPIO, push-pull output, low (off) until a sound plays. */
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT,
+                                                  M5PM1_GPIO3_SPEAKER_AMP_EN, 0));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_FUNC0,
+                                                  M5PM1_GPIO_FUNC_MASK(M5PM1_SPEAKER_AMP_PIN),
+                                                  M5PM1_GPIO_FUNC_GPIO(M5PM1_SPEAKER_AMP_PIN)));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_MODE,
+                                                  0, M5PM1_GPIO3_SPEAKER_AMP_EN));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV,
+                                                  M5PM1_GPIO3_SPEAKER_AMP_EN, 0));
 
     ESP_LOGI(TAG, "M5PM1 id=0x%02x pwr=0x%02x->0x%02x hold=0x%02x->0x%02x l3b_power=on",
              device_id, pwr_cfg, new_pwr_cfg, hold_cfg, new_hold_cfg);
@@ -341,9 +367,18 @@ void stick_s3_board_prepare_deep_sleep(void)
     }
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT,
-                                                  M5PM1_GPIO2_L3B_POWER_EN, 0));
+                                                  M5PM1_GPIO2_L3B_POWER_EN |
+                                                  M5PM1_GPIO3_SPEAKER_AMP_EN, 0));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV,
                                                   M5PM1_GPIO2_L3B_POWER_EN, 0));
+}
+
+esp_err_t stick_s3_board_speaker_amp(bool on)
+{
+    ESP_RETURN_ON_FALSE(s_pmic_dev != NULL, ESP_ERR_INVALID_STATE, TAG, "PMIC unavailable");
+    return pmic_update_reg(M5PM1_REG_GPIO_OUT,
+                           on ? 0 : M5PM1_GPIO3_SPEAKER_AMP_EN,
+                           on ? M5PM1_GPIO3_SPEAKER_AMP_EN : 0);
 }
 
 bool stick_s3_side_button_pressed(void)
