@@ -38,9 +38,9 @@ Service UUID:
 
 ### Advertising, Pairing, and Authorization
 
-With no active BLE link, a press of the `primary` button advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5106` for pairing. A VoiceStick without an authorized host opens this window by itself after boot or wake. The window closes after 60 seconds or a successful encrypted BLE bond. Each VoiceStick authorizes one host at a time but keeps the bonds of up to four hosts, so a previous host can be authorized again in the pairing window without forgetting the device in its system Bluetooth settings. When bond storage is full, the oldest bond other than the authorized host's is removed.
+With no active BLE link, a 3-second hold of `secondary` (checked on release, not while a recording runs) advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5106` for pairing; so does a press of `primary` when the `local_trigger` setting is `off` (with the trigger on, `primary` records instead, see `settings.set`). A VoiceStick without an authorized host opens this window by itself after boot or wake. The window closes after 60 seconds or a successful encrypted BLE bond. Each VoiceStick authorizes one host at a time but keeps the bonds of up to four hosts, so a previous host can be authorized again in the pairing window without forgetting the device in its system Bluetooth settings. When bond storage is full, the oldest bond other than the authorized host's is removed.
 
-Outside the pairing window, a VoiceStick with an authorized host advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107` for reconnection; this advertisement is not discoverable, so system "add device" lists only show a VoiceStick in its pairing window. After a link comes up without encryption, the firmware waits 1.5 seconds before sending an SMP Security Request so a host can pair or restore encryption on its own first. Hosts should start pairing a few hundred milliseconds after the link is up rather than with the connection itself, because NimBLE answers a pairing request from a host it still has keys for with Pairing Failed while still reading remote features. A 3-second hold of `secondary` opens the pairing window. Earlier legacy firmware advertised the service UUID directly.
+Outside the pairing window, a VoiceStick with an authorized host advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107` for reconnection; this advertisement is not discoverable, so system "add device" lists only show a VoiceStick in its pairing window. After a link comes up without encryption, the firmware waits 1.5 seconds before sending an SMP Security Request so a host can pair or restore encryption on its own first. Hosts should start pairing a few hundred milliseconds after the link is up rather than with the connection itself, because NimBLE answers a pairing request from a host it still has keys for with Pairing Failed while still reading remote features. Earlier legacy firmware advertised the service UUID directly.
 
 Desktop apps use the pairing advertisement in the device picker and check the encrypted `authorized` characteristic before saving the device. Background scanning uses the reconnect and legacy advertisements and matches the local `VS-XXXX` list. Firmware validates the saved host bond before accepting control, stream, or OTA writes or sending notifications. Desktop apps can connect to multiple VoiceSticks simultaneously.
 
@@ -416,13 +416,28 @@ Pure presentation command for boards advertising `"display"`. Firmware does not 
 - `scene`: Built-in visual state advertised in `device.get_info.display.scenes` (currently `"idle"`, `"recording"`, `"busy"`, `"error"`).
 - `text`: Optional short UTF-8 display hint/label (empty string clears custom text). Current StickS3 LVGL font renders ASCII labels directly.
 
+#### 7. `settings.get` / `settings.set` *(fork)*
+
+Device settings kept in NVS (namespace `vs_settings`), so they survive reboots, deep sleep and an app-only flash. `settings.get` takes no params; `settings.set` takes one or both keys, checks them, saves them, applies them and returns the full settings.
+
+```json
+{"id": 30, "method": "settings.get"}
+{"id": 30, "result": {"local_trigger": "toggle", "volume": 60}}
+{"id": 31, "method": "settings.set", "params": {"local_trigger": "hold"}}
+{"id": 31, "result": {"local_trigger": "hold", "volume": 60}}
+```
+
+- `local_trigger`: `"off"`, `"toggle"` (default) or `"hold"`. When it is not `off`, `primary` records on the device itself whenever no host `audio_in` or `input` stream is armed, with or without a BLE link: `toggle` starts on a press and stops on the next press, `hold` stops on release. A host stream takes the button back while it is armed; a local recording and a host recording exclude each other. Until the device stores recordings, a local recording is captured and discarded.
+- `volume`: integer 0 through 75, percent of the codec output for tones (default 60; 0 silences them).
+- A missing params object, no known key, an unknown trigger name or a volume out of range returns `invalid_params`; a failed NVS write returns `internal`.
+
 ---
 
 ### Output peripherals
 
 The App addresses each output through `output.set` and selects the peripheral with `kind`. LCDs, RGB LEDs, and future haptic actuators belong to this interface. A board may have several output kinds at once. A command targets one kind, so a game can update the score on the LCD and trigger a vibration independently.
 
-Current boards advertise one visual output through `display.output` and implement `lcd` or `rgb`. For future boards with multiple outputs, the proposed discovery field is a top-level `outputs` object in `device.get_info`, keyed by supported kind. A linear motor would advertise `haptic` there. Its driver would generate a bounded vibration pulse from the duration and intensity requested by the App and report the supported limits. Current firmware does not advertise or implement haptics. The existing `display.set` remains available for legacy visual scenes.
+Current boards advertise one visual output through `display.output` and implement `lcd` or `rgb`. For future boards with multiple outputs, the proposed discovery field is a top-level `outputs` object in `device.get_info`, keyed by supported kind. A linear motor would advertise `haptic` there. Its driver would generate a bounded vibration pulse from the duration and intensity requested by the App and report the supported limits. Current firmware does not advertise or implement haptics. This fork advertises `tone` there on boards with a speaker (see Tones below). The existing `display.set` remains available for legacy visual scenes.
 
 #### Direct LCD and RGB output
 
@@ -441,6 +456,16 @@ LCD requests supply a title of up to 31 UTF-8 bytes, text of up to 95 UTF-8 byte
 RGB boards advertising `"effects":["breathe"]` in `display` can animate a color locally. Send `"effect":"breathe"` with an integer `period_ms` from 500 through 10000. The period covers a full brighten-and-dim cycle. Each new color starts at its minimum brightness and reaches its peak halfway through the cycle. A subsequent static color (or zero) cancels the animation. The desktop voice workflow uses red during recording and green during finalization, both with a 2000 ms period. Confirmation and completion clear the animation before the App sends the NOP window stop. Errors use steady purple. Direct RGB outputs without the effect use steady colors.
 
 Direct output and NOP ownership are independent. Desktop voice clients map their own workflow to content, disable local capture display feedback on direct-output boards, and close the voice window when sending confirmation, ready, or error output. A game can send scores or colors using the same method without opening a voice stream or a NOP window. Older firmware omits `display.output`; desktop clients use the original `display.set` scenes there. New firmware continues accepting that legacy method.
+
+#### Tones *(fork)*
+
+Boards with a speaker (the StickS3: ES8311 codec and AW8737 amplifier) advertise `"outputs":{"tone":{"names":[...]}}` in `device.get_info` and play a built-in tone on request. The names are `dictation_started`, `dictation_finished`, `dictation_failed`, `sync_started`, `sync_complete` and `sync_failed`; the firmware plays the dictation tones itself around a local recording. Tones play at the `volume` setting, queue (up to 4) behind one already playing and can sound during a recording.
+
+```json
+{"id":23,"method":"output.set","params":{"kind":"tone","name":"sync_complete"}}
+```
+
+The reply is an empty success result once the tone is queued. A board without a speaker returns `unsupported`, an unknown name `invalid_params`, a full queue `busy`.
 
 ---
 
@@ -565,7 +590,7 @@ Replenishes downlink frame credits as the device drains its playback buffer:
 
 ### Runtime Reset & Deep Sleep
 
-- **Non-persistent runtime state**: NVS stores only `device_uuid` and BLE bonds/owner. Active streams, display state, and connection parameters are strictly volatile.
+- **Non-persistent runtime state**: NVS stores only `device_uuid`, BLE bonds/owner and the `settings.set` values. Active streams, display state, and connection parameters are strictly volatile.
 - **Disconnect**: Firmware immediately stops all streams, powers off sensors/microphone, and resets display to default idle.
 - **Deep sleep**:
   - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage.

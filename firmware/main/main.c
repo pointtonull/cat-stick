@@ -24,6 +24,8 @@
 
 #include "audio_pipeline.h"
 #include "board.h"
+#include "settings.h"
+#include "sound.h"
 #include "ui_status.h"
 #include "voice_ble.h"
 
@@ -43,6 +45,11 @@ static const char *TAG = "voice_stick";
 #define MAX_BUTTONS 4
 #define IMU_MIN_LEASE_MS 500
 #define IMU_MAX_LEASE_MS 5000
+/* Holding secondary this long with no BLE link opens the pairing window
+ * (the primary press records locally instead, VoiceStick ADR-004). */
+#define PAIRING_HOLD_MS 3000
+/* The drain from stop to the done event takes one Opus frame; far less than this. */
+#define LOCAL_FINISH_TIMEOUT_US (5 * 1000000LL)
 
 typedef enum {
     AUDIO_TRIGGER_IMMEDIATE,
@@ -75,6 +82,7 @@ typedef enum {
     APP_EVENT_OTA_PROGRESS,
     APP_EVENT_OTA_DONE,
     APP_EVENT_OTA_END,
+    APP_EVENT_LOCAL_CAPTURE_DONE,
 } app_event_type_t;
 
 typedef struct {
@@ -84,6 +92,7 @@ typedef struct {
     uint32_t written;
     uint32_t size;
     char *json;
+    audio_pipeline_stats_t stats;
 } app_event_t;
 
 /* Owned by app_event_task. */
@@ -110,6 +119,20 @@ static struct {
     int trigger_button_idx;
     bool local_display_feedback;
 } s_audio_stream;
+
+/* A recording started on the stick itself, with no host stream armed
+ * (VoiceStick ADR-004). It excludes a host capture: one microphone, one
+ * pipeline. "finishing" covers the drain between stop and the done event. */
+static struct {
+    bool capturing;
+    bool finishing;
+    uint16_t stream_id;
+    local_trigger_t trigger; /* the mode it started with */
+    int64_t finishing_since_us;
+} s_local_capture;
+
+static settings_t s_settings;
+static int64_t s_secondary_down_ms = -1;
 
 static struct {
     bool active;
@@ -187,7 +210,9 @@ static uint16_t alloc_stream_id(void)
         }
         if ((s_input_stream.active && s_input_stream.stream_id == id) ||
             (s_audio_stream.active && s_audio_stream.stream_id == id) ||
-            (s_imu_stream.active && s_imu_stream.stream_id == id)) {
+            (s_imu_stream.active && s_imu_stream.stream_id == id) ||
+            ((s_local_capture.capturing || s_local_capture.finishing) &&
+             s_local_capture.stream_id == id)) {
             continue;
         }
         return id;
@@ -261,13 +286,24 @@ static void release_ota_pm_locks(void)
     s_ota_pm_locked = false;
 }
 
+static bool local_capture_busy(void)
+{
+    /* A lost done event must not keep the stick awake for good. */
+    if (s_local_capture.finishing &&
+        esp_timer_get_time() - s_local_capture.finishing_since_us > LOCAL_FINISH_TIMEOUT_US) {
+        ESP_LOGW(TAG, "local capture id=%u: no done event, give up waiting", s_local_capture.stream_id);
+        s_local_capture.finishing = false;
+    }
+    return s_local_capture.capturing || s_local_capture.finishing;
+}
+
 static void restart_inactivity_timer(void)
 {
     if (!s_inactivity_timer) {
         return;
     }
     (void)esp_timer_stop(s_inactivity_timer);
-    if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
+    if (!s_audio_stream.capturing && !s_local_capture.capturing && !s_imu_stream.active && !s_ota_updating) {
         esp_err_t err = esp_timer_start_once(s_inactivity_timer, ACTIVE_WINDOW_TIMEOUT_US);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start inactivity timer failed: %s", esp_err_to_name(err));
@@ -281,8 +317,8 @@ static void restart_deep_sleep_timer(void)
         return;
     }
     (void)esp_timer_stop(s_deep_sleep_timer);
-    if (!s_imu_stream.active && !s_audio_stream.capturing && !s_ota_updating &&
-        !is_external_powered()) {
+    if (!s_imu_stream.active && !s_audio_stream.capturing && !s_local_capture.capturing &&
+        !s_ota_updating && !is_external_powered()) {
         uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
         if (!voice_ble_is_connected() && DISCONNECTED_SLEEP_TIMEOUT_US < timeout_us) {
             timeout_us = DISCONNECTED_SLEEP_TIMEOUT_US;
@@ -345,6 +381,10 @@ static void render_display_state(void)
     if (s_ota_updating || s_pairing_open) {
         return;
     }
+    if (s_local_capture.capturing) {
+        ui_status_set_recording(s_local_capture.stream_id);
+        return;
+    }
     if (!voice_ble_is_connected()) {
         ui_status_set_advertising();
         return;
@@ -382,7 +422,7 @@ static void emit_stream_closed(uint16_t stream_id, const char *reason)
 
 static bool start_audio_capture(void)
 {
-    if (!s_audio_stream.active || s_audio_stream.capturing ||
+    if (!s_audio_stream.active || s_audio_stream.capturing || local_capture_busy() ||
         s_ota_updating || voice_ble_ota_is_active() || !voice_ble_is_connected()) {
         return false;
     }
@@ -422,6 +462,125 @@ static void stop_audio_capture(bool wait_for_exit)
     if (s_audio_stream.local_display_feedback) {
         render_display_state();
     }
+}
+
+/* Until the flash store exists, the local sink takes every packet and lets
+ * the pipeline count what a stored message would hold. */
+static esp_err_t local_capture_sink(const audio_pipeline_packet_t *packet, void *ctx)
+{
+    (void)packet;
+    (void)ctx;
+    return ESP_OK;
+}
+
+/* Runs on the pipeline's audio_tx task once the last packet left the sink. */
+static void local_capture_done(const audio_pipeline_stats_t *stats, void *ctx)
+{
+    (void)ctx;
+    if (s_app_event_queue) {
+        app_event_t event = {.type = APP_EVENT_LOCAL_CAPTURE_DONE, .stats = *stats};
+        if (xQueueSend(s_app_event_queue, &event, pdMS_TO_TICKS(500)) != pdTRUE) {
+            ESP_LOGW(TAG, "local capture done event lost");
+        }
+    }
+}
+
+/* The local trigger answers primary only while no host stream is armed: an
+ * audio_in stream records the press for the host, an input stream makes it
+ * a host gesture (confirm, pause). */
+static bool local_trigger_armed(void)
+{
+    return s_settings.local_trigger != LOCAL_TRIGGER_OFF && !s_audio_stream.active &&
+           !s_input_stream.active && !s_ota_updating && !voice_ble_ota_is_active();
+}
+
+static void start_local_capture(void)
+{
+    if (local_capture_busy() || s_audio_stream.capturing) {
+        return;
+    }
+    const uint16_t id = alloc_stream_id();
+    esp_err_t err = acquire_recording_pm_locks();
+    if (err == ESP_OK) {
+        err = audio_pipeline_start_local(id, local_capture_sink, local_capture_done, NULL);
+        if (err != ESP_OK) {
+            release_recording_pm_locks();
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "local capture start failed: %s", esp_err_to_name(err));
+        (void)sound_play(SOUND_DICTATION_FAILED);
+        return;
+    }
+    s_local_capture.capturing = true;
+    s_local_capture.stream_id = id;
+    s_local_capture.trigger = s_settings.local_trigger;
+    ESP_LOGI(TAG, "local capture start id=%u trigger=%s", id,
+             settings_trigger_name(s_local_capture.trigger));
+    /* The tone plays while the microphone already runs, so it opens the recording. */
+    (void)sound_play(SOUND_DICTATION_STARTED);
+    note_activity();
+    render_display_state();
+}
+
+static void stop_local_capture(bool wait_for_exit)
+{
+    if (!s_local_capture.capturing) {
+        return;
+    }
+    s_local_capture.capturing = false;
+    s_local_capture.finishing = true;
+    s_local_capture.finishing_since_us = esp_timer_get_time();
+    (void)audio_pipeline_stop(wait_for_exit);
+    if (wait_for_exit) {
+        /* Forced stop (OTA, low battery): the done event only logs, no tone. */
+        s_local_capture.finishing = false;
+    }
+    release_recording_pm_locks();
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    render_display_state();
+}
+
+static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
+{
+    ESP_LOGI(TAG, "local capture done id=%u: packets=%" PRIu32 " bytes=%" PRIu32
+             " duration=%" PRIu32 "ms peak=%" PRIu32 " dropped=%" PRIu32
+             " errors read=%" PRIu32 " encode=%" PRIu32 " sink=%" PRIu32,
+             s_local_capture.stream_id, stats->packets, stats->bytes, stats->duration_ms,
+             stats->peak, stats->dropped, stats->read_errors, stats->encode_errors,
+             stats->sink_errors);
+    if (!local_capture_busy()) {
+        return; /* forced stop, or the leftover of a start that failed */
+    }
+    const bool failed = stats->read_errors || stats->sink_errors || stats->dropped;
+    s_local_capture.capturing = false; /* the pipeline may end on its own */
+    s_local_capture.finishing = false;
+    release_recording_pm_locks();
+    (void)sound_play(failed ? SOUND_DICTATION_FAILED : SOUND_DICTATION_FINISHED);
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    render_display_state();
+}
+
+/* Returns true when the primary event belongs to the local trigger. */
+static bool handle_local_primary(bool down)
+{
+    if (s_local_capture.capturing) {
+        const bool stop = s_local_capture.trigger == LOCAL_TRIGGER_HOLD ? !down : down;
+        if (stop) {
+            stop_local_capture(false);
+        }
+        return true;
+    }
+    if (s_local_capture.finishing) {
+        return true; /* the release of the stopping press, or a press during the drain */
+    }
+    if (!down || !local_trigger_armed()) {
+        return false;
+    }
+    start_local_capture();
+    return true;
 }
 
 static void close_imu_stream(bool emit_closed, const char *reason)
@@ -640,7 +799,77 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
         cJSON_AddNullToObject(res, "battery");
     }
 
+    if (sound_available()) {
+        cJSON *outputs = cJSON_AddObjectToObject(res, "outputs");
+        cJSON *tone = cJSON_AddObjectToObject(outputs, "tone");
+        cJSON *names = cJSON_AddArrayToObject(tone, "names");
+        for (int i = 0; i < SOUND_COUNT; ++i) {
+            cJSON_AddItemToArray(names, cJSON_CreateString(sound_name((sound_id_t)i)));
+        }
+    }
+
     send_rpc_result(has_id, id_num, res);
+}
+
+static cJSON *settings_json(void)
+{
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddStringToObject(res, "local_trigger", settings_trigger_name(s_settings.local_trigger));
+    cJSON_AddNumberToObject(res, "volume", s_settings.volume);
+    return res;
+}
+
+/* settings.set takes any of the keys settings.get returns and saves them in NVS. */
+static void handle_rpc_settings_set(bool has_id, double id_num, const cJSON *params)
+{
+    if (!cJSON_IsObject(params)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "params object required");
+        return;
+    }
+    settings_t next = s_settings;
+    const cJSON *trigger = cJSON_GetObjectItemCaseSensitive(params, "local_trigger");
+    const cJSON *volume = cJSON_GetObjectItemCaseSensitive(params, "volume");
+    uint64_t volume_value = 0;
+    if (!trigger && !volume) {
+        send_rpc_error(has_id, id_num, "invalid_params", "local_trigger or volume required");
+        return;
+    }
+    if (trigger && !settings_trigger_from_name(cJSON_GetStringValue(trigger), &next.local_trigger)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "local_trigger must be off, toggle or hold");
+        return;
+    }
+    if (volume) {
+        if (!json_exact_uint(volume, &volume_value) || volume_value > SOUND_VOLUME_MAX) {
+            send_rpc_error(has_id, id_num, "invalid_params", "volume must be an integer 0..75");
+            return;
+        }
+        next.volume = (int)volume_value;
+    }
+    esp_err_t err = settings_save(&next);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "settings save failed: %s", esp_err_to_name(err));
+        send_rpc_error(has_id, id_num, "internal", "settings not saved");
+        return;
+    }
+    s_settings = next;
+    (void)sound_set_volume(s_settings.volume);
+    ESP_LOGI(TAG, "settings.set local_trigger=%s volume=%d",
+             settings_trigger_name(s_settings.local_trigger), s_settings.volume);
+    send_rpc_result(has_id, id_num, settings_json());
+}
+
+static void handle_rpc_output_tone(double id_num, const cJSON *params)
+{
+    sound_id_t id;
+    if (!sound_available()) {
+        send_rpc_error(true, id_num, "unsupported", "board has no speaker");
+    } else if (!sound_from_name(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "name")), &id)) {
+        send_rpc_error(true, id_num, "invalid_params", "unknown tone name");
+    } else if (sound_play(id) != ESP_OK) {
+        send_rpc_error(true, id_num, "busy", "tone queue full");
+    } else {
+        send_rpc_result(true, id_num, cJSON_CreateObject());
+    }
 }
 
 static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *params)
@@ -1061,7 +1290,9 @@ static void handle_control_rpc(const char *json)
         const cJSON *hint = cJSON_GetObjectItemCaseSensitive(params, "low_battery_hint");
         uint64_t rgb = 0;
         uint32_t period_ms = 0;
-        if (!board_has_display() || !kind || strcmp(kind, ui_status_output_kind())) {
+        if (kind && !strcmp(kind, "tone")) {
+            handle_rpc_output_tone(id_num, params);
+        } else if (!board_has_display() || !kind || strcmp(kind, ui_status_output_kind())) {
             send_rpc_error(has_id, id_num, "unsupported", "output unavailable");
         } else if (!strcmp(kind, "rgb") && (!json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "rgb"), &rgb) || rgb > 0xffffff ||
                    (hint && !cJSON_IsBool(hint)) || !rgb_effect_period(params, &period_ms))) {
@@ -1084,6 +1315,10 @@ static void handle_control_rpc(const char *json)
         }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
+    } else if (strcmp(method, "settings.get") == 0) {
+        send_rpc_result(has_id, id_num, settings_json());
+    } else if (strcmp(method, "settings.set") == 0) {
+        handle_rpc_settings_set(has_id, id_num, params);
     } else {
         send_rpc_error(has_id, id_num, "unsupported", "unknown method");
     }
@@ -1109,12 +1344,30 @@ static void handle_button_event(const app_event_t *event)
              s_buttons[idx].name, down ? "down" : "up", s_buttons_mask);
     note_activity();
 
+    if (idx == 0 && handle_local_primary(down)) {
+        return;
+    }
+
     if (!voice_ble_has_active_link()) {
-        if (idx == 0 && down && !s_audio_stream.capturing && !s_ota_updating) {
+        if (strcmp(s_buttons[idx].name, "secondary") == 0) {
+            if (down) {
+                s_secondary_down_ms = event->timestamp_ms;
+            } else {
+                const bool held = s_secondary_down_ms >= 0 &&
+                    (int64_t)event->timestamp_ms - s_secondary_down_ms >= PAIRING_HOLD_MS;
+                s_secondary_down_ms = -1;
+                if (held && !local_capture_busy() && !s_audio_stream.capturing && !s_ota_updating) {
+                    ESP_LOGI(TAG, "secondary held, open pairing");
+                    voice_ble_open_pairing();
+                }
+            }
+        } else if (idx == 0 && down && !s_audio_stream.capturing && !s_ota_updating) {
+            /* Only reached with the local trigger off: upstream's pairing press. */
             voice_ble_open_pairing();
         }
         return;
     }
+    s_secondary_down_ms = -1;
 
     /* Send HID input snapshot first so it strictly precedes any audio START/END on stream_tx. */
     if (s_input_stream.active) {
@@ -1151,12 +1404,13 @@ static void enter_deep_sleep(bool low_battery)
         restart_deep_sleep_timer();
         return;
     }
-    if (s_audio_stream.capturing && !low_battery) {
+    if ((s_audio_stream.capturing || local_capture_busy()) && !low_battery) {
         restart_deep_sleep_timer();
         return;
     }
     if (low_battery) {
         close_all_streams(true, "low_battery");
+        stop_local_capture(true);
     }
 
     if (is_external_powered()) {
@@ -1404,9 +1658,8 @@ static void app_event_task(void *arg)
             }
             release_ota_pm_locks();
             reset_runtime_state(false, NULL);
-            if (!s_pairing_open) {
-                ui_status_set_advertising();
-            }
+            /* Advertising, or the recording screen of a local capture. */
+            render_display_state();
             break;
         case APP_EVENT_PAIRING_OPENED:
             s_pairing_open = true;
@@ -1425,7 +1678,8 @@ static void app_event_task(void *arg)
             update_battery_status();
             break;
         case APP_EVENT_INACTIVITY_TIMEOUT:
-            if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
+            if (!s_audio_stream.capturing && !local_capture_busy() && !s_imu_stream.active &&
+                !s_ota_updating) {
                 if (!s_display_dimmed) {
                     esp_err_t err = ui_status_set_brightness(DISPLAY_DIM_BRIGHTNESS);
                     if (err == ESP_OK) {
@@ -1446,6 +1700,7 @@ static void app_event_task(void *arg)
         case APP_EVENT_OTA_BEGIN:
             s_ota_updating = true;
             close_all_streams(true, "ota");
+            stop_local_capture(true);
             stop_fast_downlink_window();
             if (acquire_ota_pm_locks() != ESP_OK) {
                 ESP_LOGW(TAG, "acquire OTA pm lock failed");
@@ -1467,6 +1722,9 @@ static void app_event_task(void *arg)
             s_display_text[0] = '\0';
             note_activity();
             render_display_state();
+            break;
+        case APP_EVENT_LOCAL_CAPTURE_DONE:
+            handle_local_capture_done(&event.stats);
             break;
         }
     }
@@ -1682,6 +1940,15 @@ void app_main(void)
         ui_status_set_error("BLE init failed");
     } else {
         ui_status_set_device_name(voice_ble_device_name());
+    }
+
+    /* After voice_ble_init, which initialises NVS; defaults when it failed. */
+    (void)settings_load(&s_settings);
+    esp_err_t sound_err = sound_init();
+    if (sound_err == ESP_OK) {
+        (void)sound_set_volume(s_settings.volume);
+    } else if (sound_err != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGE(TAG, "sound init failed: %s", esp_err_to_name(sound_err));
     }
 
     esp_err_t audio_err = audio_pipeline_init();
