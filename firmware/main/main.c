@@ -15,6 +15,7 @@
 #include "../common/rgb_effect_params.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
@@ -2022,7 +2023,10 @@ void app_main(void)
     if (store_init() != ESP_OK) {
         ui_status_set_error("Storage error");
     }
-    ESP_LOGI(TAG, "main stack free after store init: %u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    ESP_LOGI(TAG, "after store init: main stack free=%u, internal heap free=%u largest=%u",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     esp_err_t sound_err = sound_init();
     if (sound_err == ESP_OK) {
         (void)sound_set_volume(s_settings.volume);

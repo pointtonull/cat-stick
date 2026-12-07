@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -34,6 +35,8 @@ static const char *TAG = "audio_pipeline";
  * long for the sink to catch up before a frame counts as dropped. */
 #define LOCAL_ENQUEUE_TIMEOUT_MS 1000
 
+/* Opus needs a deep stack. It lives in PSRAM: 32 KB of contiguous internal RAM is not left once the store is
+ * mounted (VoiceStick ADR-005). The audio task never touches flash, which a PSRAM stack would forbid. */
 #define AUDIO_TASK_STACK 32768
 #define TX_TASK_STACK 4096
 #define LOCAL_TX_TASK_STACK 6144
@@ -69,6 +72,14 @@ static audio_pipeline_stats_t s_stats;
 static uint32_t now_timestamp_ms(void)
 {
     return (uint32_t)((uint64_t)esp_timer_get_time() / 1000ULL);
+}
+
+/* Internal RAM is what task stacks and DMA need: log what is left and the biggest piece of it. */
+static void log_internal_heap(const char *where)
+{
+    ESP_LOGI(TAG, "internal heap %s: free=%u largest=%u", where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 static bool tasks_exited(void)
@@ -209,7 +220,8 @@ static void audio_task(void *arg)
     ESP_LOGI(TAG, "audio task exit: enqueued=%" PRIu32 " overflow_drops=%" PRIu32,
              enqueued, dropped);
     s_audio_task = NULL;
-    vTaskDelete(NULL);
+    /* Created WithCaps, so deleted WithCaps: IDF frees the PSRAM stack from a short-lived helper task. */
+    vTaskDeleteWithCaps(NULL);
 }
 
 static bool send_packet_with_retry(const audio_packet_t *pkt, TickType_t deadline, bool has_deadline)
@@ -383,21 +395,27 @@ static esp_err_t start_capture(uint16_t stream_id, uint32_t initial_seq,
         .len = 0,
     };
     (void)xQueueSend(s_tx_queue, &start_pkt, 0);
+    log_internal_heap("at capture start");
 
-    /* The local sink writes to flash (LittleFS, VoiceStick ADR-005): more stack. */
+    /* The local sink writes to flash (LittleFS, VoiceStick ADR-005): more stack, and it must stay internal. */
     BaseType_t ok = xTaskCreatePinnedToCore(sink ? local_tx_task : tx_task, "audio_tx",
                                             sink ? LOCAL_TX_TASK_STACK : TX_TASK_STACK,
                                             NULL, 6, &s_tx_task, 0);
     if (ok != pdPASS) {
+        ESP_LOGE(TAG, "no memory for the audio_tx task");
+        log_internal_heap("after the failure");
         atomic_store(&s_running, false);
         s_tx_task = NULL;
         deinit_session_resources();
         return ESP_ERR_NO_MEM;
     }
 
-    ok = xTaskCreatePinnedToCore(audio_task, "audio_pipeline", AUDIO_TASK_STACK,
-                                 NULL, 5, &s_audio_task, AUDIO_TASK_CORE);
+    ok = xTaskCreatePinnedToCoreWithCaps(audio_task, "audio_pipeline", AUDIO_TASK_STACK,
+                                         NULL, 5, &s_audio_task, AUDIO_TASK_CORE,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
+        ESP_LOGE(TAG, "no memory for the audio_pipeline task");
+        log_internal_heap("after the failure");
         atomic_store(&s_running, false);
         s_audio_task = NULL;
         audio_packet_t end_pkt = {
