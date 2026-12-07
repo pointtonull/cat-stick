@@ -26,6 +26,7 @@
 #include "board.h"
 #include "settings.h"
 #include "sound.h"
+#include "store.h"
 #include "ui_status.h"
 #include "voice_ble.h"
 
@@ -83,6 +84,7 @@ typedef enum {
     APP_EVENT_OTA_DONE,
     APP_EVENT_OTA_END,
     APP_EVENT_LOCAL_CAPTURE_DONE,
+    APP_EVENT_LOCAL_CAPTURE_CUT,
 } app_event_type_t;
 
 typedef struct {
@@ -130,6 +132,19 @@ static struct {
     local_trigger_t trigger; /* the mode it started with */
     int64_t finishing_since_us;
 } s_local_capture;
+
+/* The stored message of a local capture (VoiceStick ADR-005). The audio_tx
+ * task writes it from the sink; the app task reads it in the done handler,
+ * which the tx task queues after its last sink call, and resets it before the
+ * next start, when no tx task runs. */
+static struct {
+    uint32_t id;
+    store_result_t cut;      /* STORE_OK, or why frames stopped being stored */
+    bool cut_queued;         /* APP_EVENT_LOCAL_CAPTURE_CUT is on its way */
+    bool finished;           /* the END packet reached the sink */
+    store_result_t finish;   /* what store_finish answered */
+    store_message_t message;
+} s_local_store;
 
 static settings_t s_settings;
 static int64_t s_secondary_down_ms = -1;
@@ -464,13 +479,37 @@ static void stop_audio_capture(bool wait_for_exit)
     }
 }
 
-/* Until the flash store exists, the local sink takes every packet and lets
- * the pipeline count what a stored message would hold. */
+/* Runs on the pipeline's audio_tx task: every Opus frame goes to the open
+ * message, the END packet commits it. When the store fills or a write fails,
+ * the message keeps what it has and the app task stops the capture. */
 static esp_err_t local_capture_sink(const audio_pipeline_packet_t *packet, void *ctx)
 {
-    (void)packet;
     (void)ctx;
-    return ESP_OK;
+    if (packet->len == 0) {
+        if (packet->flags == VOICE_BLE_FLAG_END) {
+            s_local_store.finish = store_finish(&s_local_store.message);
+            s_local_store.finished = true;
+        }
+        return ESP_OK;
+    }
+    if (s_local_store.cut == STORE_OK) {
+        const store_result_t r = store_append(packet->seq, packet->data, packet->len);
+        if (r == STORE_OK) {
+            return ESP_OK;
+        }
+        s_local_store.cut = r;
+    }
+    if (!s_local_store.cut_queued && s_app_event_queue) {
+        /* Retried on the next frame when the queue is full. */
+        const app_event_t event = {.type = APP_EVENT_LOCAL_CAPTURE_CUT};
+        s_local_store.cut_queued = xQueueSend(s_app_event_queue, &event, 0) == pdTRUE;
+    }
+    return ESP_FAIL;
+}
+
+static const char *store_problem_text(store_result_t r)
+{
+    return r == STORE_FULL ? "Storage full" : "Storage error";
 }
 
 /* Runs on the pipeline's audio_tx task once the last packet left the sink. */
@@ -500,6 +539,16 @@ static void start_local_capture(void)
         return;
     }
     const uint16_t id = alloc_stream_id();
+    /* No room for a message, no recording: a stored message is never overwritten. */
+    memset(&s_local_store, 0, sizeof(s_local_store));
+    const store_result_t opened = store_begin(id, &s_local_store.id);
+    if (opened != STORE_OK) {
+        ESP_LOGW(TAG, "local capture refused: store %s", store_result_name(opened));
+        (void)sound_play(SOUND_DICTATION_FAILED);
+        ui_status_set_error(store_problem_text(opened));
+        note_activity();
+        return;
+    }
     esp_err_t err = acquire_recording_pm_locks();
     if (err == ESP_OK) {
         err = audio_pipeline_start_local(id, local_capture_sink, local_capture_done, NULL);
@@ -509,13 +558,14 @@ static void start_local_capture(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "local capture start failed: %s", esp_err_to_name(err));
+        store_discard();
         (void)sound_play(SOUND_DICTATION_FAILED);
         return;
     }
     s_local_capture.capturing = true;
     s_local_capture.stream_id = id;
     s_local_capture.trigger = s_settings.local_trigger;
-    ESP_LOGI(TAG, "local capture start id=%u trigger=%s", id,
+    ESP_LOGI(TAG, "local capture start id=%u message=%08" PRIu32 " trigger=%s", id, s_local_store.id,
              settings_trigger_name(s_local_capture.trigger));
     /* The tone plays while the microphone already runs, so it opens the recording. */
     (void)sound_play(SOUND_DICTATION_STARTED);
@@ -550,10 +600,19 @@ static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
              s_local_capture.stream_id, stats->packets, stats->bytes, stats->duration_ms,
              stats->peak, stats->dropped, stats->read_errors, stats->encode_errors,
              stats->sink_errors);
+    const store_message_t *msg = &s_local_store.message;
+    ESP_LOGI(TAG, "local capture message=%08" PRIu32 " %s: frames=%" PRIu32 " bytes=%" PRIu64
+             " flags=0x%x cut=%s audio=%" PRIu32 "ms",
+             s_local_store.id, s_local_store.finished ? store_result_name(s_local_store.finish) : "not_finished",
+             msg->frames, msg->bytes, msg->flags, store_result_name(s_local_store.cut), stats->packets * 60);
     if (!local_capture_busy()) {
         return; /* forced stop, or the leftover of a start that failed */
     }
-    const bool failed = stats->read_errors || stats->sink_errors || stats->dropped;
+    /* A message cut by a full store is kept, but the recording did not end
+     * where the user ended it: that is signalled like a failure. */
+    const bool store_failed = s_local_store.cut != STORE_OK || !s_local_store.finished ||
+                              (s_local_store.finish != STORE_OK && s_local_store.finish != STORE_EMPTY);
+    const bool failed = stats->read_errors || stats->dropped || store_failed;
     s_local_capture.capturing = false; /* the pipeline may end on its own */
     s_local_capture.finishing = false;
     release_recording_pm_locks();
@@ -561,6 +620,10 @@ static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
     restart_inactivity_timer();
     restart_deep_sleep_timer();
     render_display_state();
+    if (store_failed) {
+        ui_status_set_error(store_problem_text(s_local_store.cut != STORE_OK ? s_local_store.cut
+                                                                              : s_local_store.finish));
+    }
 }
 
 /* Returns true when the primary event belongs to the local trigger. */
@@ -1451,6 +1514,7 @@ static void enter_deep_sleep(bool low_battery)
         return;
     }
 
+    store_close_open(); /* a low-battery stop already committed it; this is the safety net */
     ESP_LOGI(TAG, "deep sleep go");
     esp_deep_sleep_start();
 }
@@ -1701,6 +1765,7 @@ static void app_event_task(void *arg)
             s_ota_updating = true;
             close_all_streams(true, "ota");
             stop_local_capture(true);
+            store_close_open(); /* the reboot after the update must find no open message */
             stop_fast_downlink_window();
             if (acquire_ota_pm_locks() != ESP_OK) {
                 ESP_LOGW(TAG, "acquire OTA pm lock failed");
@@ -1725,6 +1790,14 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_LOCAL_CAPTURE_DONE:
             handle_local_capture_done(&event.stats);
+            break;
+        case APP_EVENT_LOCAL_CAPTURE_CUT:
+            /* The store took its last frame: end the recording here. */
+            if (s_local_capture.capturing) {
+                ESP_LOGW(TAG, "local capture id=%u cut: store %s", s_local_capture.stream_id,
+                         store_result_name(s_local_store.cut));
+                stop_local_capture(false);
+            }
             break;
         }
     }
@@ -1944,6 +2017,12 @@ void app_main(void)
 
     /* After voice_ble_init, which initialises NVS; defaults when it failed. */
     (void)settings_load(&s_settings);
+    /* Also needs NVS (the message id counter). Without a store the stick runs
+     * on and refuses local recordings. */
+    if (store_init() != ESP_OK) {
+        ui_status_set_error("Storage error");
+    }
+    ESP_LOGI(TAG, "main stack free after store init: %u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     esp_err_t sound_err = sound_init();
     if (sound_err == ESP_OK) {
         (void)sound_set_volume(s_settings.volume);

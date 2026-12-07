@@ -35,6 +35,8 @@ static const char *TAG = "audio_pipeline";
 #define LOCAL_ENQUEUE_TIMEOUT_MS 1000
 
 #define AUDIO_TASK_STACK 32768
+#define TX_TASK_STACK 4096
+#define LOCAL_TX_TASK_STACK 6144
 /* Encode on the second core when there is one; BLE runs on core 0. */
 #define AUDIO_TASK_CORE (portNUM_PROCESSORS - 1)
 
@@ -276,8 +278,10 @@ static void local_tx_task(void *arg)
     const audio_pipeline_stats_t stats = s_stats;
     const audio_pipeline_done_t done = s_done;
     void *ctx = s_sink_ctx;
-    ESP_LOGI(TAG, "local capture exit: packets=%" PRIu32 " bytes=%" PRIu32 " dropped=%" PRIu32,
-             stats.packets, stats.bytes, stats.dropped);
+    ESP_LOGI(TAG, "local capture exit: packets=%" PRIu32 " bytes=%" PRIu32 " dropped=%" PRIu32
+             " sink_errors=%" PRIu32 " stack_free=%u",
+             stats.packets, stats.bytes, stats.dropped, stats.sink_errors,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     s_tx_task = NULL;
     if (done) {
         done(&stats, ctx);
@@ -380,7 +384,9 @@ static esp_err_t start_capture(uint16_t stream_id, uint32_t initial_seq,
     };
     (void)xQueueSend(s_tx_queue, &start_pkt, 0);
 
-    BaseType_t ok = xTaskCreatePinnedToCore(sink ? local_tx_task : tx_task, "audio_tx", 4096,
+    /* The local sink writes to flash (LittleFS, VoiceStick ADR-005): more stack. */
+    BaseType_t ok = xTaskCreatePinnedToCore(sink ? local_tx_task : tx_task, "audio_tx",
+                                            sink ? LOCAL_TX_TASK_STACK : TX_TASK_STACK,
                                             NULL, 6, &s_tx_task, 0);
     if (ok != pdPASS) {
         atomic_store(&s_running, false);

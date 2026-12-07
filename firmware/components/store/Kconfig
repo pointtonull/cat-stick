@@ -1,0 +1,12 @@
+menu "Voice Stick message store"
+
+    config VOICE_STICK_STORE_LIMIT_KB
+        int "Cap the message store at this many KB (0 = the whole partition)"
+        default 0
+        range 0 1984
+        help
+            For a test image that fills the store quickly: a message starts only
+            with 64 KB of room under the cap and stops 32 KB before it. Leave 0
+            on the stick's normal build.
+
+endmenu
