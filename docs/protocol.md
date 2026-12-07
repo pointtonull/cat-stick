@@ -479,7 +479,12 @@ The board records on its own (`local_trigger`) and keeps each message in flash a
     - `started_ms`: the uptime when the recording started;
     - `frames`;
     - `flags`: bit0 recovered after a reset, bit1 cut short because the store was full, bit2 cut short by a write error;
-    - `gesture`: how the recording was started, 0 = not recorded.
+    - `gesture`: how the recording was started, the same byte as in the file's trailer (VoiceStick ADR-008):
+      - 0: not recorded. This firmware writes 0 until its button gestures are built.
+      - 1: click.
+      - 2: hold.
+      - 3: double click. The host transcribes it with its best model.
+      - Other values are reserved, and a host treats them as 0.
   - Otherwise the entry has `"damaged": true`. It can still be read and deleted.
   - A message that is still recording is never listed.
 - **`store.read`** sends message `id` from `offset` (optional, default 0, at most `bytes`) as `0x05` frames on `stream_tx`, after the reply. The frames go out as fast as the link takes them, and the board asks for its fast connection interval meanwhile.
