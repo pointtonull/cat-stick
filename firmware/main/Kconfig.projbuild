@@ -17,6 +17,25 @@ menu "Voice Stick"
             soon after the computer sleeps or leaves. Values above the deep
             sleep timeout have no effect.
 
+    config VOICE_STICK_SYNC_WAKE_INTERVAL_S
+        int "Deep sleep before a sync wake while a message is queued (seconds, 0 = never)"
+        range 0 86400
+        default 3600
+        help
+            Before deep sleep on battery, a store holding at least one message
+            arms a timer: the stick wakes after this long, advertises for the
+            host with a dark screen, and sleeps again (VoiceStick ADR-011).
+            An empty store sleeps until a button or USB wakes it.
+
+    config VOICE_STICK_SYNC_WAKE_ADVERTISE_S
+        int "Advertising window of a sync wake with no host (seconds)"
+        range 5 300
+        default 10
+        help
+            After a sync wake, the stick sleeps again once it has gone this
+            long without a host connected. A connected host gets the normal
+            timeout, and a running store.read holds it off.
+
     config VOICE_STICK_BLE_BATTERY_STATUS
         bool "Report battery status over BLE"
         default n

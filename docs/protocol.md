@@ -665,6 +665,8 @@ Replenishes downlink frame credits as the device drains its playback buffer:
   - VoiceStick C3 turns off its status LED while waiting for the host and enters deep sleep after 60 minutes idle on battery (or 1 minute while disconnected).
   - Active leased streams (`imu`), active audio capture, or OTA prevent deep sleep.
   - Waking from deep sleep via the front button boots cleanly, reconnects BLE, and goes through the standard App initialization handshake before any voice or game streams run.
+  - With the `local_trigger` setting `toggle`, the click that wakes the device also starts a local recording once it has booted (about 1.5 s later; the start tone marks it), even though the button was released before the firmware could see it. A press still held when the buttons are read is handled as a normal press (`hold` records until its release).
+  - **Sync wake (fork)**: while the store holds at least one message, deep sleep also arms a timer (`CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S`, 1 hour). The timer wake keeps the display dark and advertises; with no host connected it sleeps again after `CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S` (10 s). A connected host gets the normal timeouts, and a running `store.read` holds off sleep. A button press ends the sync wake (display on, normal timeouts). An empty store sleeps until a button or USB wakes it.
 
 ### BLE Link Parameters & Power Strategy
 

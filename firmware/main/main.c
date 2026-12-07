@@ -54,6 +54,10 @@ static const char *TAG = "voice_stick";
 #define PAIRING_HOLD_MS 3000
 /* The drain from stop to the done event takes one Opus frame; far less than this. */
 #define LOCAL_FINISH_TIMEOUT_US (5 * 1000000LL)
+/* While a message is queued the stick wakes from deep sleep to advertise for
+ * the host, then sleeps again (VoiceStick ADR-011). */
+#define SYNC_WAKE_INTERVAL_US ((uint64_t)CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S * 1000000ULL)
+#define SYNC_WAKE_ADVERTISE_US ((uint64_t)CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S * 1000000ULL)
 
 typedef enum {
     AUDIO_TRIGGER_IMMEDIATE,
@@ -88,6 +92,7 @@ typedef enum {
     APP_EVENT_OTA_END,
     APP_EVENT_LOCAL_CAPTURE_DONE,
     APP_EVENT_LOCAL_CAPTURE_CUT,
+    APP_EVENT_WAKE_PRESS,
 } app_event_type_t;
 
 typedef struct {
@@ -191,6 +196,13 @@ static char s_output_title[32], s_output_icon[12];
 static uint32_t s_output_rgb, s_output_period_ms;
 static bool s_output_low_battery_hint;
 static bool s_display_dimmed;
+/* Woken by the sync timer, not by a person (ADR-011): the screen stays dark
+ * and the stick sleeps again soon without a host. A button event ends it. */
+static bool s_sync_wake;
+/* The front button woke the stick from deep sleep (ADR-011). */
+static bool s_woken_by_primary;
+/* Set by the button driver once primary went down after boot. */
+static volatile bool s_primary_down_seen;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -222,6 +234,7 @@ static esp_timer_handle_t s_handshake_timer;
 static esp_timer_handle_t s_deep_sleep_timer;
 static esp_timer_handle_t s_battery_refresh_timer;
 static QueueHandle_t s_app_event_queue;
+static TaskHandle_t s_app_event_task;
 
 static void update_battery_status(void);
 static void update_ble_link_speed(void);
@@ -361,8 +374,11 @@ static void restart_deep_sleep_timer(void)
     if (!s_imu_stream.active && !s_audio_stream.capturing && !s_local_capture.capturing &&
         !s_ota_updating && !s_store_read.active && !is_external_powered()) {
         uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
-        if (!voice_ble_is_connected() && DISCONNECTED_SLEEP_TIMEOUT_US < timeout_us) {
-            timeout_us = DISCONNECTED_SLEEP_TIMEOUT_US;
+        if (!voice_ble_is_connected()) {
+            const uint64_t alone_us = s_sync_wake ? SYNC_WAKE_ADVERTISE_US : DISCONNECTED_SLEEP_TIMEOUT_US;
+            if (alone_us < timeout_us) {
+                timeout_us = alone_us;
+            }
         }
         esp_err_t err = esp_timer_start_once(s_deep_sleep_timer, timeout_us);
         if (err != ESP_OK) {
@@ -403,7 +419,7 @@ static void update_ble_link_speed(void)
 
 static void note_activity(void)
 {
-    if (s_display_dimmed) {
+    if (s_display_dimmed && !s_sync_wake) {
         esp_err_t err = ui_status_set_brightness(DISPLAY_ACTIVE_BRIGHTNESS);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "restore brightness failed: %s", esp_err_to_name(err));
@@ -760,6 +776,26 @@ static bool handle_local_primary(bool down)
     }
     start_local_capture();
     return true;
+}
+
+/* The click that wakes the stick from deep sleep is over before the button
+ * driver starts, about 1.3 s after reset, so the driver reports no press
+ * (ADR-011). In toggle mode it starts the recording once the app is up; the
+ * start tone says when to speak. A press still held when the driver started
+ * is reported by the driver, so it is never replayed here. */
+static void handle_wake_press(void)
+{
+    if (s_primary_down_seen || gpio_get_level(s_buttons[0].gpio) == 0) {
+        ESP_LOGI(TAG, "wake press: the button driver reports it");
+        return;
+    }
+    if (s_settings.local_trigger != LOCAL_TRIGGER_TOGGLE || !local_trigger_armed()) {
+        ESP_LOGI(TAG, "wake press not replayed: local_trigger=%s",
+                 settings_trigger_name(s_settings.local_trigger));
+        return;
+    }
+    ESP_LOGI(TAG, "wake press: start the recording the waking click asked for");
+    (void)handle_local_primary(true);
 }
 
 static void close_imu_stream(bool emit_closed, const char *reason)
@@ -1743,6 +1779,11 @@ static void handle_button_event(const app_event_t *event)
     }
     const bool down = event->type == APP_EVENT_BUTTON_DOWN;
     const uint32_t bit = 1u << idx;
+    if (s_sync_wake) {
+        /* A person is here: light the screen and use the normal timeouts. */
+        s_sync_wake = false;
+        ESP_LOGI(TAG, "sync wake ended by a button");
+    }
     if (down) {
         s_buttons_mask |= bit;
     } else {
@@ -1806,6 +1847,28 @@ static void handle_button_event(const app_event_t *event)
     }
 }
 
+/* While the store holds a message, the timer wakes the stick to advertise
+ * for the host (ADR-011); the front button wakes it as before. */
+static void arm_sync_wake(void)
+{
+    /* A plain if, not #if: an option missing from sdkconfig fails the build. */
+    if (CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S == 0) {
+        return;
+    }
+    store_status_t status;
+    if (store_status(&status) != STORE_OK || status.messages == 0) {
+        ESP_LOGI(TAG, "no sync wake: no message queued");
+        return;
+    }
+    const esp_err_t err = esp_sleep_enable_timer_wakeup(SYNC_WAKE_INTERVAL_US);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "sync wake not armed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "sync wake in %d s: %" PRIu32 " messages queued",
+             CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S, status.messages);
+}
+
 static void enter_deep_sleep(bool low_battery)
 {
     if (s_ota_updating || voice_ble_ota_is_active() ||
@@ -1861,6 +1924,11 @@ static void enter_deep_sleep(bool low_battery)
     }
 
     store_close_open(); /* a low-battery stop already committed it; this is the safety net */
+    if (!low_battery) {
+        /* After board_prepare_deep_sleep, which clears every wake source, and
+         * after the commit above, which can add a message. */
+        arm_sync_wake();
+    }
     ESP_LOGI(TAG, "deep sleep go");
     esp_deep_sleep_start();
 }
@@ -1905,6 +1973,9 @@ static void button_down_cb(void *button_handle, void *usr_data)
 {
     (void)button_handle;
     const uint32_t button = (uint32_t)(uintptr_t)usr_data;
+    if (button == 0) {
+        s_primary_down_seen = true;
+    }
 #if CONFIG_IDF_TARGET_ESP32C3
     if (!s_button_pm_locked[button]) {
         esp_err_t err = esp_pm_lock_acquire(s_button_no_light_sleep);
@@ -1980,6 +2051,9 @@ static void app_event_task(void *arg)
 {
     (void)arg;
     app_event_t event;
+    /* Events queue up until app_main is done: a press handled earlier would
+     * meet default settings (trigger off) and no store or audio pipeline. */
+    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     while (true) {
         TickType_t wait = portMAX_DELAY;
         if (s_imu_stream.active) {
@@ -2151,6 +2225,9 @@ static void app_event_task(void *arg)
                 stop_local_capture(false);
             }
             break;
+        case APP_EVENT_WAKE_PRESS:
+            handle_wake_press();
+            break;
         }
     }
 }
@@ -2201,7 +2278,7 @@ static esp_err_t init_buttons(void)
     }
 
     BaseType_t ok = xTaskCreate(app_event_task, "app_event_task", 5120,
-                                NULL, 6, NULL);
+                                NULL, 6, &s_app_event_task);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -2342,13 +2419,25 @@ static void update_battery_status(void)
 
 void app_main(void)
 {
+    const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
     ESP_LOGI(TAG, "boot reset_reason=%d wakeup_causes=0x%" PRIx32,
-             esp_reset_reason(), esp_sleep_get_wakeup_causes());
+             esp_reset_reason(), wake_causes);
+    /* A button wins over the timer when both fired. */
+    s_sync_wake = (wake_causes & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0 &&
+                  (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) == 0;
 
     ESP_ERROR_CHECK(init_power_management());
     ESP_ERROR_CHECK(board_init());
     s_imu = board_imu();
     ESP_ERROR_CHECK(ui_status_init());
+    if (s_sync_wake) {
+        /* Nobody is looking: no backlight until a button says otherwise. */
+        if (ui_status_set_brightness(0) == ESP_OK) {
+            s_display_dimmed = true;
+        }
+        ESP_LOGI(TAG, "sync wake: screen dark, advertising for %d s without a host",
+                 CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S);
+    }
     ESP_ERROR_CHECK(init_inactivity_timer());
     ESP_ERROR_CHECK(init_handshake_timer());
     ESP_ERROR_CHECK(init_deep_sleep_timer());
@@ -2358,6 +2447,10 @@ void app_main(void)
     voice_ble_set_control_callback(ble_control_cb);
     voice_ble_set_ota_callback(ble_ota_cb);
     ESP_ERROR_CHECK(init_buttons());
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+    s_woken_by_primary = (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) != 0 &&
+                         (esp_sleep_get_ext1_wakeup_status() & (1ULL << s_buttons[0].gpio)) != 0;
+#endif
 
     esp_err_t err = voice_ble_init();
     if (err != ESP_OK) {
@@ -2408,4 +2501,11 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
 #endif
+
+    if (s_woken_by_primary) {
+        /* Queued behind any press the driver reported during boot. */
+        queue_app_event(APP_EVENT_WAKE_PRESS);
+    }
+    ESP_LOGI(TAG, "app ready: handling events");
+    xTaskNotifyGive(s_app_event_task);
 }
