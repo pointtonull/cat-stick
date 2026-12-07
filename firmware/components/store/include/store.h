@@ -22,6 +22,7 @@ typedef struct {
     uint64_t capacity;      /* bytes the store may use (the partition, or the Kconfig limit) */
     uint64_t used;          /* bytes LittleFS has allocated */
     uint32_t next_id;
+    bool full;              /* too little room to start a message: deleting synced ones frees it */
 } store_status_t;
 
 typedef struct {
@@ -52,5 +53,20 @@ void store_discard(void);
 /* Commits whatever message is open; for deep sleep and restart. Safe to call
  * any time, from any task. */
 void store_close_open(void);
+
+/* --- Sync (VoiceStick ADR-006); all on the app task, never while recording --- */
+
+#define STORE_LIST_MAX 16
+
+/* The committed messages above `after_id`, lowest id first, at most `max`
+ * (capped at STORE_LIST_MAX); `more` when others follow. */
+store_result_t store_list(uint32_t after_id, store_info_t *out, size_t max, size_t *count, bool *more);
+store_result_t store_info(uint32_t id, store_info_t *out);
+/* A read-only fd on committed message `id` and its size; -1 (errno ENOENT for
+ * an unknown id) on failure. The caller closes it. */
+int store_open_message(uint32_t id, uint64_t *size);
+/* Deletes committed message `id` only when it is `bytes` long and its SHA-256
+ * is `sha256`. STORE_MISMATCH or STORE_NOT_FOUND leave the store as it was. */
+store_result_t store_delete(uint32_t id, uint64_t bytes, const uint8_t sha256[STORE_SHA256_LEN]);
 
 const char *store_result_name(store_result_t r);

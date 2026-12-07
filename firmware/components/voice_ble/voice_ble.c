@@ -45,6 +45,9 @@ static const char *TAG = "voice_ble";
 #define ADV_RETRY_DELAY_MS 1000
 #define CONTROL_REASM_TIMEOUT_US (2 * 1000000LL)
 #define IMU_MIN_FREE_MBUFS 16
+/* store_data frames: the header, and the most a notification holds at the preferred MTU (247 - 3). */
+#define STORE_DATA_HEADER_LEN 20
+#define STORE_FRAME_MAX 244
 
 static atomic_bool s_connected;
 static atomic_bool s_stream_tx_subscribed;
@@ -1576,6 +1579,72 @@ esp_err_t voice_ble_send_input(uint16_t stream_id, uint16_t seq, uint32_t timest
         (uint8_t)((buttons_mask >> 24) & 0xff),
     };
     return notify_with_retry(s_stream_tx_attr_handle, frame, sizeof(frame), NULL, 0);
+}
+
+size_t voice_ble_store_payload_max(void)
+{
+    if (!s_connected || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return 0;
+    }
+    size_t budget = (size_t)ble_att_mtu(s_conn_handle) - 3;
+    if (budget > STORE_FRAME_MAX) {
+        budget = STORE_FRAME_MAX;
+    }
+    return budget > STORE_DATA_HEADER_LEN ? budget - STORE_DATA_HEADER_LEN : 0;
+}
+
+esp_err_t voice_ble_send_store_data(uint16_t stream_id, uint8_t flags, uint32_t message_id, uint32_t offset,
+                                    const uint8_t *payload, size_t len)
+{
+    if (!s_connected || !s_stream_tx_subscribed || s_pairing_open ||
+        s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len > voice_ble_store_payload_max()) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    /* Bulk data yields to control_tx, input and audio under congestion, like imu. */
+    if (os_msys_num_free() < IMU_MIN_FREE_MBUFS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    const uint8_t header[STORE_DATA_HEADER_LEN] = {
+        VOICE_BLE_PROTOCOL_VERSION,
+        VOICE_BLE_TYPE_STORE_DATA,
+        STORE_DATA_HEADER_LEN,
+        0,
+        (uint8_t)(stream_id & 0xff),
+        (uint8_t)(stream_id >> 8),
+        flags,
+        0,
+        (uint8_t)(message_id & 0xff),
+        (uint8_t)((message_id >> 8) & 0xff),
+        (uint8_t)((message_id >> 16) & 0xff),
+        (uint8_t)((message_id >> 24) & 0xff),
+        (uint8_t)(offset & 0xff),
+        (uint8_t)((offset >> 8) & 0xff),
+        (uint8_t)((offset >> 16) & 0xff),
+        (uint8_t)((offset >> 24) & 0xff),
+        (uint8_t)(len & 0xff),
+        (uint8_t)((len >> 8) & 0xff),
+        0,
+        0,
+    };
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(header, sizeof(header));
+    if (!om) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (len > 0 && os_mbuf_append(om, payload, len) != 0) {
+        os_mbuf_free_chain(om);
+        return ESP_ERR_NO_MEM;
+    }
+    /* NimBLE frees the mbuf on failure too; the caller resends from the same offset. */
+    const int rc = ble_gatts_notify_custom(s_conn_handle, s_stream_tx_attr_handle, om);
+    if (rc != 0) {
+        return rc == BLE_HS_ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
+    record_tx_activity();
+    return ESP_OK;
 }
 
 esp_err_t voice_ble_send_nop(void)

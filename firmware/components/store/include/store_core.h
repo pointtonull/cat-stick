@@ -53,6 +53,8 @@ typedef enum {
     STORE_EMPTY,     /* nothing was recorded: the temp file is gone, no message */
     STORE_NOT_READY, /* no store (not mounted, or no message open) */
     STORE_BAD_ARG,
+    STORE_NOT_FOUND, /* no committed message with that id */
+    STORE_MISMATCH,  /* the host's length or hash is not the file's: nothing was deleted */
 } store_result_t;
 
 typedef struct {
@@ -120,6 +122,44 @@ typedef struct {
     uint32_t failed;        /* temp files left as they were (an error, or past the per-boot limit) */
     uint32_t other;         /* names that are not ours, left alone */
 } store_scan_t;
+
+/* --- Sync: list, read and delete committed messages (VoiceStick ADR-006) --- */
+
+#define STORE_SHA256_LEN 32
+
+typedef struct {
+    uint32_t id;
+    uint64_t bytes;      /* the file size */
+    bool valid;          /* header and trailer parsed; the fields below are set only then */
+    uint16_t flags;      /* STORE_FLAG_* */
+    uint8_t gesture;
+    uint32_t frames;
+    uint32_t started_ms; /* uptime at the start: tells apart two messages with one id */
+} store_info_t;
+
+/* What a committed message's header and trailer say. STORE_NOT_FOUND when no
+ * committed file has that id (a .tmp is never one). A file whose header or
+ * trailer does not parse is STORE_OK with `valid` false: it can still be synced. */
+store_result_t store_message_info(const char *dir, uint32_t id, store_info_t *out);
+
+/* The ids of the committed messages above `after_id`, lowest first, at most
+ * `max` of them; `more` is true when others above them were left out. */
+store_result_t store_list_ids(const char *dir, uint32_t after_id, uint32_t *ids, size_t max, size_t *count,
+                              bool *more);
+
+/* A running hash; store.c backs it with SHA-256, the host test with a fake. */
+typedef struct {
+    void *ctx;
+    bool (*update)(void *ctx, const uint8_t *data, size_t len);
+    bool (*finish)(void *ctx, uint8_t digest[STORE_SHA256_LEN]);
+} store_hasher_t;
+
+/* Deletes committed message `id` only when the file is `bytes` long and the
+ * hasher's digest of all of it is `digest`; otherwise STORE_MISMATCH and the
+ * file stays. `buf` (any size) is the read buffer. */
+store_result_t store_delete_checked(const char *dir, uint32_t id, uint64_t bytes,
+                                    const uint8_t digest[STORE_SHA256_LEN], const store_hasher_t *hasher,
+                                    uint8_t *buf, size_t buf_len);
 
 /* Runs once at boot, before any writer: commits each temp file (cut to its last
  * whole record, trailer flag STORE_FLAG_RECOVERED unless it already had a

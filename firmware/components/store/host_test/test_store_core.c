@@ -372,6 +372,128 @@ static void test_scan_never_overwrites(const char *root)
     }
 }
 
+static void commit_one(uint32_t id, int n, uint16_t len, uint16_t flags)
+{
+    store_writer_t w = record(id, n, len, 1 << 20);
+    w.flags |= flags;
+    w.gesture = 2;
+    CHECK(store_writer_commit(&w) == STORE_OK);
+}
+
+static void test_message_info(const char *root)
+{
+    fresh_dir(root, "info");
+    commit_one(3, 5, 100, STORE_FLAG_FULL);
+    store_info_t info;
+    CHECK(store_message_info(s_dir, 3, &info) == STORE_OK);
+    CHECK(info.valid && info.id == 3);
+    CHECK(info.bytes == STORE_HEADER_LEN + 5 * (STORE_RECORD_HEADER_LEN + 100) + STORE_TRAILER_LEN);
+    CHECK(info.frames == 5 && info.flags == STORE_FLAG_FULL && info.gesture == 2);
+    CHECK(info.started_ms == 123456);
+
+    CHECK(store_message_info(s_dir, 4, &info) == STORE_NOT_FOUND);
+    store_writer_t open = record(5, 1, 10, 1 << 20);
+    CHECK(store_message_info(s_dir, 5, &info) == STORE_NOT_FOUND); /* a .tmp is not a message */
+    store_writer_discard(&open);
+
+    spit(6, STORE_EXT_DONE, (const uint8_t *)"not a message", 13);
+    CHECK(store_message_info(s_dir, 6, &info) == STORE_OK);
+    CHECK(!info.valid && info.bytes == 13 && info.frames == 0);
+    CHECK(store_message_info(s_dir, 0, &info) == STORE_BAD_ARG);
+}
+
+static void test_list_ids(const char *root)
+{
+    fresh_dir(root, "list");
+    const uint32_t made[] = {9, 2, 7, 5};
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); ++i) {
+        commit_one(made[i], 1, 10, 0);
+    }
+    store_writer_t open = record(11, 1, 10, 1 << 20); /* recording: not listed */
+    spit(1, ".bak", (const uint8_t *)"x", 1);
+
+    uint32_t ids[8];
+    size_t count = 99;
+    bool more = false;
+    CHECK(store_list_ids(s_dir, 0, ids, 2, &count, &more) == STORE_OK);
+    CHECK(count == 2 && ids[0] == 2 && ids[1] == 5 && more);
+    CHECK(store_list_ids(s_dir, 5, ids, 2, &count, &more) == STORE_OK);
+    CHECK(count == 2 && ids[0] == 7 && ids[1] == 9 && !more);
+    CHECK(store_list_ids(s_dir, 9, ids, 2, &count, &more) == STORE_OK);
+    CHECK(count == 0 && !more);
+    CHECK(store_list_ids(s_dir, 0, ids, 8, &count, &more) == STORE_OK);
+    CHECK(count == 4 && ids[0] == 2 && ids[1] == 5 && ids[2] == 7 && ids[3] == 9 && !more);
+    CHECK(store_list_ids(s_dir, 0, NULL, 0, &count, &more) == STORE_OK);
+    CHECK(count == 0 && more);
+    store_writer_discard(&open);
+}
+
+/* Not SHA-256: any digest that changes with every byte will do for the logic. */
+typedef struct {
+    uint8_t d[STORE_SHA256_LEN];
+    size_t n;
+    bool fail;
+} fake_hash_t;
+
+static bool fake_update(void *ctx, const uint8_t *data, size_t len)
+{
+    fake_hash_t *h = ctx;
+    for (size_t i = 0; i < len; ++i, ++h->n) {
+        h->d[h->n % STORE_SHA256_LEN] = (uint8_t)(h->d[h->n % STORE_SHA256_LEN] * 31 + data[i] + h->n);
+    }
+    return !h->fail;
+}
+
+static bool fake_finish(void *ctx, uint8_t digest[STORE_SHA256_LEN])
+{
+    memcpy(digest, ((fake_hash_t *)ctx)->d, STORE_SHA256_LEN);
+    return true;
+}
+
+static void fake_digest(const uint8_t *data, size_t len, uint8_t out[STORE_SHA256_LEN])
+{
+    fake_hash_t h = {0};
+    fake_update(&h, data, len);
+    fake_finish(&h, out);
+}
+
+static store_result_t delete_with(uint32_t id, uint64_t bytes, const uint8_t digest[STORE_SHA256_LEN],
+                                  bool fail_update, size_t buf_len)
+{
+    fake_hash_t h = {.fail = fail_update};
+    const store_hasher_t hasher = {.ctx = &h, .update = fake_update, .finish = fake_finish};
+    uint8_t buf[64];
+    return store_delete_checked(s_dir, id, bytes, digest, &hasher, buf, buf_len);
+}
+
+static void test_delete_checked(const char *root)
+{
+    fresh_dir(root, "delete");
+    commit_one(8, 7, 200, 0);
+    static uint8_t file[1 << 12];
+    const long size = slurp(8, STORE_EXT_DONE, file, sizeof(file));
+    CHECK(size > 0);
+    uint8_t good[STORE_SHA256_LEN];
+    fake_digest(file, (size_t)size, good);
+    uint8_t bad[STORE_SHA256_LEN];
+    memcpy(bad, good, sizeof(bad));
+    bad[31] ^= 1;
+
+    CHECK(delete_with(8, (uint64_t)size - 1, good, false, 64) == STORE_MISMATCH);
+    CHECK(delete_with(8, (uint64_t)size + 1, good, false, 64) == STORE_MISMATCH);
+    CHECK(delete_with(8, (uint64_t)size, bad, false, 64) == STORE_MISMATCH);
+    CHECK(delete_with(8, (uint64_t)size, good, true, 64) == STORE_IO);
+    CHECK(exists(8, STORE_EXT_DONE));
+    CHECK(delete_with(8, (uint64_t)size, good, false, 7) == STORE_OK); /* odd chunks, same digest */
+    CHECK(!exists(8, STORE_EXT_DONE));
+    CHECK(delete_with(8, (uint64_t)size, good, false, 64) == STORE_NOT_FOUND);
+
+    store_writer_t open = record(9, 1, 10, 1 << 20);
+    CHECK(delete_with(9, 0, good, false, 64) == STORE_NOT_FOUND); /* never a .tmp */
+    CHECK(exists(9, STORE_EXT_TEMP));
+    store_writer_discard(&open);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -389,6 +511,9 @@ int main(int argc, char **argv)
     test_write_error_is_cut_back(argv[1]);
     test_scan_salvages_temp_files(argv[1]);
     test_scan_never_overwrites(argv[1]);
+    test_message_info(argv[1]);
+    test_list_ids(argv[1]);
+    test_delete_checked(argv[1]);
     if (s_failures) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);
         return 1;

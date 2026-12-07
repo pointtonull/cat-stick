@@ -74,6 +74,7 @@ All multibyte fields are **little-endian**. All v2 frames begin with `uint8_t ve
 | `0x02` | `stream_rx` | App -> Device | `audio_out` encoded audio stream frame (reserved) |
 | `0x03` | `stream_tx` | Device -> App | `imu` accelerometer / gyroscope sample frame |
 | `0x04` | `stream_tx` | Device -> App | `input` HID-style full state snapshot frame |
+| `0x05` | `stream_tx` | Device -> App | *(fork)* `store_data`: a slice of a stored message, sent for `store.read` |
 | `0x10` | `control_rx` / `control_tx` | Bidirectional | Single-packet UTF-8 JSON control/event frame |
 | `0x1F` | `control_rx` / `control_tx` | Bidirectional | Chunked UTF-8 JSON control/event frame |
 
@@ -187,6 +188,31 @@ struct InputStreamFrame {
 - Clients derive edges via `changed = mask ^ prev_mask` and measure press/double-click durations via `uint32` wrap-safe `(timestamp_ms - prev_timestamp_ms)`.
 - **Self-healing against packet loss**: If `seq` advances by more than 1, the host resets in-progress gesture timers (such as double-click detection) and snaps its held button state to `buttons_mask` without ever leaving a stuck key.
 
+### Store Data Frame (`type = 0x05`) *(fork)*
+
+Used on `stream_tx` to send the bytes of a stored message after a `store.read` (see `store.*` below):
+
+```text
+struct StoreDataFrame {
+  uint8_t  version;       // 2
+  uint8_t  type;          // 0x05 store_data
+  uint16_t header_len;    // >= 20 (20-byte fixed prefix + optional extension bytes)
+  uint16_t stream_id;     // stream ID returned by store.read
+  uint8_t  flags;         // bit0=start (first frame of this read), bit1=end (last byte of the file)
+  uint8_t  reserved;      // 0
+  uint32_t message_id;    // the stored message
+  uint32_t offset;        // file offset of payload[0]
+  uint16_t payload_len;   // file bytes in this frame (0 only for an empty read at the end of the file)
+  uint16_t reserved2;     // 0
+  // uint8_t ext[header_len - 20];
+  uint8_t  payload[payload_len];
+}
+```
+
+- Readers locate `payload` at byte offset `header_len`, as for audio.
+- The file is sent in order, with no gap: each frame's `offset` is the previous one's plus its `payload_len`. A frame is at most 244 bytes (the 247-byte preferred MTU less the ATT header), so a 1 MB message is about 4,600 frames. The host writes `payload` at `offset`. A gap, or an `offset` it did not expect, means frames were lost: it reads again from the last offset it holds.
+- The frame with `end` carries the last byte. The host then has the whole file and checks it with `store.delete`. No `stream.closed` follows a complete read.
+
 ### Link Wake-Up Frame (`type = 0x00`)
 
 Used on `stream_tx` as a minimal 4-byte uplink frame (`[0x02, 0x00, 0x00, 0x00]`) to wake the BLE peripheral radio briefly under `slave_latency > 0` without negotiating a connection parameter change:
@@ -222,7 +248,8 @@ All JSON payloads on `control_rx` and `control_tx` use full English `snake_case`
   - `unsupported` — method, stream kind, codec, rate, or capability is not supported by this board/firmware.
   - `invalid_params` — missing, malformed, or out-of-range parameters.
   - `busy` — hardware resource cannot be acquired right now (e.g., OTA active, or board cannot run concurrent streams).
-  - `not_found` — unknown or already-closed `stream_id`.
+  - `not_found` — unknown or already-closed `stream_id`; *(fork)* no stored message with that id.
+  - `mismatch` *(fork)* — `store.delete`'s `bytes` or `sha256` is not the stored file's, so nothing was deleted.
   - `internal` — unexpected hardware/driver failure.
 - Event `seq` is a monotonic unsigned integer per connection. Event `timestamp_ms` is the device's monotonic millisecond clock (exact unsigned JSON integer `<= 2^53 - 1`).
 
@@ -284,6 +311,7 @@ Board capability variations:
 - **MagiClick 2P5**: `"hardware": "magiclick_2p5"`, `"imu": {"channels": ["accel"], "rates_hz": [50], "accel_lsb_per_g": ..., "max_lease_ms": 5000}`, `"display": {...}`, `"battery": null` (if unsupported).
 - **Future speaker board**: includes `"streams": { ..., "audio_out": {"codecs": ["opus"], "sample_rates": [16000, 24000], "channels": [1], "frame_ms": [60], "max_buffer_frames": 12} }`.
 - `device_uuid` is a persistent UUIDv4 stored in NVS across reboots and re-pairing.
+- *(fork)* A board whose message store is mounted adds `"store": {"messages": 3, "used": 81920, "capacity": 2031616, "full": false}`. Its presence means the board has the `store.*` methods. `full` means a new recording cannot start until synced messages are deleted.
 
 #### 2. `device.reset`
 
@@ -431,6 +459,41 @@ Device settings kept in NVS (namespace `vs_settings`), so they survive reboots, 
 - `volume`: integer 0 through 75, percent of the codec output for tones (default 60; 0 silences them).
 - A missing params object, no known key, an unknown trigger name or a volume out of range returns `invalid_params`; a failed NVS write returns `internal`.
 
+#### 8. `store.list` / `store.read` / `store.delete` *(fork)*
+
+The board records on its own (`local_trigger`) and keeps each message in flash as one file in the VSM1 format: a 32-byte header, one record per Opus frame and a 12-byte trailer (VoiceStick ADR-005, `components/store/include/store_core.h`). These three methods move the messages to the host. A message is deleted only once the host proves it holds an exact copy (VoiceStick ADR-006). Message ids are never reused. A board without a mounted store answers `unsupported`.
+
+```json
+{"id": 40, "method": "store.list", "params": {"after_id": 0}}
+{"id": 40, "result": {"messages": [{"id": 7, "bytes": 52344, "started_ms": 812340, "frames": 290, "flags": 0, "gesture": 0},
+                                   {"id": 9, "bytes": 13, "damaged": true}],
+                      "total": 2, "used": 81920, "capacity": 2031616, "full": false, "more": false}}
+{"id": 41, "method": "store.read", "params": {"id": 7, "offset": 0}}
+{"id": 41, "result": {"stream_id": 4, "id": 7, "bytes": 52344, "offset": 0}}
+{"id": 42, "method": "store.delete", "params": {"id": 7, "bytes": 52344, "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}
+{"id": 42, "result": {"id": 7, "total": 1, "full": false}}
+```
+
+- **`store.list`** returns the committed messages above `after_id` (optional, default 0), lowest id first. A page holds at most 8, fewer when the reply would not fit one control message. While `more` is true, the host asks again with the last id it got.
+  - Each entry has `id` and `bytes`, the file size. A file whose header and trailer parse also has:
+    - `started_ms`: the uptime when the recording started;
+    - `frames`;
+    - `flags`: bit0 recovered after a reset, bit1 cut short because the store was full, bit2 cut short by a write error;
+    - `gesture`: how the recording was started, 0 = not recorded.
+  - Otherwise the entry has `"damaged": true`. It can still be read and deleted.
+  - A message that is still recording is never listed.
+- **`store.read`** sends message `id` from `offset` (optional, default 0, at most `bytes`) as `0x05` frames on `stream_tx`, after the reply. The frames go out as fast as the link takes them, and the board asks for its fast connection interval meanwhile.
+  - One read runs at a time: a new `store.read` ends the one before, with `stream.closed` reason `replaced`.
+  - `stream.stop` with the read's `stream_id` ends it, with no event.
+  - Starting a recording ends the read, with reason `recording`: a recording never waits for a sync. So do an OTA and a reset.
+  - If the board cannot send or read the file, the read ends with reason `link_lost` or `read_error`. The host resumes with `offset`.
+  - The method answers `busy` while recording or updating, before `stream_tx` and `control_tx` are subscribed, and while the link is still at the 23-byte default MTU. It answers `not_found` for an unknown id.
+- **`store.delete`** deletes message `id` only when the stored file is exactly `bytes` long and its SHA-256 is `sha256` (64 hex digits) over the whole file, header and trailer included. The board hashes the file again before it deletes, which takes a moment for a long message.
+  - On success the reply carries the new `total` and `full`.
+  - A wrong length or hash returns `mismatch` and keeps the file.
+  - An unknown id returns `not_found`, which is also what the host gets when it retries a delete that already succeeded.
+  - It answers `busy` while recording or updating, and while that message is being read.
+
 ---
 
 ### Output peripherals
@@ -550,7 +613,7 @@ Emitted when firmware passively terminates a stream without an explicit `stream.
 }
 ```
 
-Standard `reason` values: `"lease_expired"`, `"ota"`, `"low_battery"`, `"error"`.
+Standard `reason` values: `"lease_expired"`, `"ota"`, `"low_battery"`, `"error"`. *(fork)* A `store.read` stream can also close with `"recording"`, `"replaced"`, `"reset"`, `"link_lost"` or `"read_error"`.
 
 #### 3. `stream.credit` *(reserved for future `audio_out`)*
 

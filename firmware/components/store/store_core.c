@@ -417,3 +417,128 @@ store_result_t store_scan(const char *dir, store_scan_t *out)
     }
     return STORE_OK;
 }
+
+store_result_t store_message_info(const char *dir, uint32_t id, store_info_t *out)
+{
+    if (!dir || !out) {
+        return STORE_BAD_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    char path[STORE_PATH_MAX];
+    if (!store_path(path, sizeof(path), dir, id, STORE_EXT_DONE)) {
+        return STORE_BAD_ARG;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return errno == ENOENT ? STORE_NOT_FOUND : STORE_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return STORE_IO;
+    }
+    out->id = id;
+    out->bytes = (uint64_t)st.st_size;
+    uint8_t raw[STORE_HEADER_LEN];
+    uint8_t tail[STORE_TRAILER_LEN];
+    store_header_t h;
+    if (out->bytes >= STORE_HEADER_LEN + STORE_TRAILER_LEN && read_at(fd, 0, raw, sizeof(raw)) &&
+        store_header_decode(raw, &h) && read_at(fd, out->bytes - STORE_TRAILER_LEN, tail, sizeof(tail)) &&
+        get16(tail) == 0 && get16(tail + 2) == STORE_TRAILER_BODY_LEN) {
+        out->valid = true;
+        out->flags = get16(tail + 4);
+        out->gesture = tail[6];
+        out->frames = get32(tail + 8);
+        out->started_ms = h.started_ms;
+    }
+    close(fd);
+    return STORE_OK;
+}
+
+store_result_t store_list_ids(const char *dir, uint32_t after_id, uint32_t *ids, size_t max, size_t *count,
+                              bool *more)
+{
+    if (!dir || !count || !more || (max && !ids)) {
+        return STORE_BAD_ARG;
+    }
+    *count = 0;
+    *more = false;
+    DIR *d = opendir(dir);
+    if (!d) {
+        return STORE_IO;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const uint32_t id = store_parse_name(e->d_name, STORE_EXT_DONE);
+        if (id == 0 || id <= after_id) {
+            continue;
+        }
+        /* Keeps the `max` lowest ids in order; when full, the highest makes room. */
+        size_t n = *count;
+        if (n == max) {
+            *more = true;
+            if (max == 0 || id > ids[n - 1]) {
+                continue;
+            }
+            n--;
+        }
+        size_t i = n;
+        while (i > 0 && ids[i - 1] > id) {
+            ids[i] = ids[i - 1];
+            i--;
+        }
+        ids[i] = id;
+        *count = n + 1;
+    }
+    closedir(d);
+    return STORE_OK;
+}
+
+store_result_t store_delete_checked(const char *dir, uint32_t id, uint64_t bytes,
+                                    const uint8_t digest[STORE_SHA256_LEN], const store_hasher_t *hasher,
+                                    uint8_t *buf, size_t buf_len)
+{
+    if (!dir || !digest || !hasher || !hasher->update || !hasher->finish || !buf || buf_len == 0) {
+        return STORE_BAD_ARG;
+    }
+    char path[STORE_PATH_MAX];
+    if (!store_path(path, sizeof(path), dir, id, STORE_EXT_DONE)) {
+        return STORE_BAD_ARG;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return errno == ENOENT ? STORE_NOT_FOUND : STORE_IO;
+    }
+    struct stat st;
+    store_result_t r = STORE_OK;
+    if (fstat(fd, &st) != 0) {
+        r = STORE_IO;
+    } else if ((uint64_t)st.st_size != bytes) {
+        r = STORE_MISMATCH;
+    }
+    uint64_t left = bytes;
+    while (r == STORE_OK && left > 0) {
+        const size_t want = left < buf_len ? (size_t)left : buf_len;
+        const ssize_t n = read(fd, buf, want);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0 || !hasher->update(hasher->ctx, buf, (size_t)n)) {
+            r = STORE_IO;
+            break;
+        }
+        left -= (uint64_t)n;
+    }
+    uint8_t actual[STORE_SHA256_LEN];
+    if (r == STORE_OK && !hasher->finish(hasher->ctx, actual)) {
+        r = STORE_IO;
+    }
+    close(fd);
+    if (r == STORE_OK && memcmp(actual, digest, STORE_SHA256_LEN) != 0) {
+        r = STORE_MISMATCH;
+    }
+    if (r == STORE_OK && unlink(path) != 0) {
+        r = STORE_IO;
+    }
+    return r;
+}

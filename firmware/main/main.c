@@ -3,8 +3,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -147,6 +149,27 @@ static struct {
     store_message_t message;
 } s_local_store;
 
+/* store.read (VoiceStick ADR-006): one stored message sent as store_data frames
+ * by the app task, a few per pass of its loop. A slice stays in `buf` until its
+ * notification goes out, so a congested link never skips bytes. */
+#define STORE_READ_FRAMES_PER_PASS 8
+#define STORE_READ_RETRY_MS 5
+#define STORE_LIST_PAGE 8
+static struct {
+    bool active;
+    bool started;        /* the START frame went out */
+    bool pending;        /* buf holds the slice at `offset`, not sent yet */
+    int fd;
+    uint16_t stream_id;
+    uint32_t id;
+    uint32_t size;
+    uint32_t offset;     /* the first byte not sent yet */
+    uint16_t pending_len;
+    uint32_t frames;
+    int64_t started_us;
+    uint8_t buf[244];
+} s_store_read = {.fd = -1};
+
 static settings_t s_settings;
 static int64_t s_secondary_down_ms = -1;
 
@@ -228,7 +251,8 @@ static uint16_t alloc_stream_id(void)
             (s_audio_stream.active && s_audio_stream.stream_id == id) ||
             (s_imu_stream.active && s_imu_stream.stream_id == id) ||
             ((s_local_capture.capturing || s_local_capture.finishing) &&
-             s_local_capture.stream_id == id)) {
+             s_local_capture.stream_id == id) ||
+            (s_store_read.active && s_store_read.stream_id == id)) {
             continue;
         }
         return id;
@@ -319,7 +343,8 @@ static void restart_inactivity_timer(void)
         return;
     }
     (void)esp_timer_stop(s_inactivity_timer);
-    if (!s_audio_stream.capturing && !s_local_capture.capturing && !s_imu_stream.active && !s_ota_updating) {
+    if (!s_audio_stream.capturing && !s_local_capture.capturing && !s_imu_stream.active && !s_ota_updating &&
+        !s_store_read.active) {
         esp_err_t err = esp_timer_start_once(s_inactivity_timer, ACTIVE_WINDOW_TIMEOUT_US);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start inactivity timer failed: %s", esp_err_to_name(err));
@@ -334,7 +359,7 @@ static void restart_deep_sleep_timer(void)
     }
     (void)esp_timer_stop(s_deep_sleep_timer);
     if (!s_imu_stream.active && !s_audio_stream.capturing && !s_local_capture.capturing &&
-        !s_ota_updating && !is_external_powered()) {
+        !s_ota_updating && !s_store_read.active && !is_external_powered()) {
         uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
         if (!voice_ble_is_connected() && DISCONNECTED_SLEEP_TIMEOUT_US < timeout_us) {
             timeout_us = DISCONNECTED_SLEEP_TIMEOUT_US;
@@ -369,7 +394,7 @@ static void update_ble_link_speed(void)
     if (!voice_ble_is_connected()) {
         return;
     }
-    if (s_ota_updating || voice_ble_ota_is_active()) {
+    if (s_ota_updating || voice_ble_ota_is_active() || s_store_read.active) {
         (void)voice_ble_request_fast_interval();
     } else if (!s_handshake_window_open) {
         (void)voice_ble_request_slow_interval();
@@ -436,12 +461,101 @@ static void emit_stream_closed(uint16_t stream_id, const char *reason)
     (void)voice_ble_send_event("stream.closed", now_timestamp_ms(), data);
 }
 
+/* Ends a store.read, sent in full or not; `reason` set: a stream.closed event says why. */
+static void end_store_read(bool emit_closed, const char *reason)
+{
+    if (!s_store_read.active) {
+        return;
+    }
+    const uint16_t sid = s_store_read.stream_id;
+    const long long ms = (long long)((esp_timer_get_time() - s_store_read.started_us) / 1000);
+    if (reason) {
+        ESP_LOGW(TAG, "store.read %08" PRIu32 " stream=%u stopped at %" PRIu32 " of %" PRIu32 " bytes: %s",
+                 s_store_read.id, sid, s_store_read.offset, s_store_read.size, reason);
+    } else {
+        ESP_LOGI(TAG, "store.read %08" PRIu32 " stream=%u sent: %" PRIu32 " bytes in %" PRIu32 " frames, %lldms",
+                 s_store_read.id, sid, s_store_read.size, s_store_read.frames, ms);
+    }
+    close(s_store_read.fd);
+    s_store_read.fd = -1;
+    s_store_read.active = false;
+    s_store_read.pending = false;
+    if (emit_closed && reason) {
+        emit_stream_closed(sid, reason);
+    }
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    update_ble_link_speed();
+}
+
+/* Sends the next slices of the message being read. Returns how long the app
+ * task may block before it is called again. */
+static TickType_t pump_store_read(void)
+{
+    if (!s_store_read.active) {
+        return portMAX_DELAY;
+    }
+    for (int sent = 0; sent < STORE_READ_FRAMES_PER_PASS; ++sent) {
+        if (!s_store_read.pending) {
+            size_t want = voice_ble_store_payload_max();
+            if (want > sizeof(s_store_read.buf)) {
+                want = sizeof(s_store_read.buf);
+            }
+            const uint32_t left = s_store_read.size - s_store_read.offset;
+            if (want > left) {
+                want = left;
+            }
+            if (want == 0 && left > 0) {
+                end_store_read(voice_ble_control_ready(), "link_lost"); /* disconnected, or no room for a byte */
+                return portMAX_DELAY;
+            }
+            ssize_t got = 0;
+            if (want > 0) {
+                do {
+                    got = read(s_store_read.fd, s_store_read.buf, want);
+                } while (got < 0 && errno == EINTR);
+            }
+            if (got < 0 || (size_t)got != want) {
+                ESP_LOGE(TAG, "store.read %08" PRIu32 ": read at %" PRIu32 " failed (errno %d)", s_store_read.id,
+                         s_store_read.offset, errno);
+                end_store_read(true, "read_error");
+                return portMAX_DELAY;
+            }
+            s_store_read.pending = true;
+            s_store_read.pending_len = (uint16_t)want;
+        }
+        const bool last = s_store_read.offset + s_store_read.pending_len == s_store_read.size;
+        const uint8_t flags = (s_store_read.started ? 0 : VOICE_BLE_FLAG_START) | (last ? VOICE_BLE_FLAG_END : 0);
+        const esp_err_t err = voice_ble_send_store_data(s_store_read.stream_id, flags, s_store_read.id,
+                                                        s_store_read.offset, s_store_read.buf,
+                                                        s_store_read.pending_len);
+        if (err == ESP_ERR_NO_MEM) {
+            return pdMS_TO_TICKS(STORE_READ_RETRY_MS) ? pdMS_TO_TICKS(STORE_READ_RETRY_MS) : 1;
+        }
+        if (err != ESP_OK) {
+            /* Unsubscribed, disconnected or pairing: nobody is listening. */
+            end_store_read(voice_ble_control_ready(), "link_lost");
+            return portMAX_DELAY;
+        }
+        s_store_read.started = true;
+        s_store_read.pending = false;
+        s_store_read.offset += s_store_read.pending_len;
+        s_store_read.frames++;
+        if (last) {
+            end_store_read(false, NULL);
+            return portMAX_DELAY;
+        }
+    }
+    return 1; /* more to send: let the queue and the other tasks in first */
+}
+
 static bool start_audio_capture(void)
 {
     if (!s_audio_stream.active || s_audio_stream.capturing || local_capture_busy() ||
         s_ota_updating || voice_ble_ota_is_active() || !voice_ble_is_connected()) {
         return false;
     }
+    end_store_read(true, "recording"); /* a recording never waits for a sync */
     esp_err_t err = acquire_recording_pm_locks();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "acquire recording pm lock failed: %s", esp_err_to_name(err));
@@ -539,6 +653,7 @@ static void start_local_capture(void)
     if (local_capture_busy() || s_audio_stream.capturing) {
         return;
     }
+    end_store_read(true, "recording"); /* a recording never waits for a sync */
     const uint16_t id = alloc_stream_id();
     /* No room for a message, no recording: a stored message is never overwritten. */
     memset(&s_local_store, 0, sizeof(s_local_store));
@@ -686,6 +801,7 @@ static void close_all_streams(bool emit_closed, const char *reason)
             emit_stream_closed(id, reason);
         }
     }
+    end_store_read(emit_closed, reason ? reason : "reset");
 }
 
 static void reset_runtime_state(bool emit_closed, const char *reason)
@@ -870,6 +986,16 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
         for (int i = 0; i < SOUND_COUNT; ++i) {
             cJSON_AddItemToArray(names, cJSON_CreateString(sound_name((sound_id_t)i)));
         }
+    }
+
+    /* Fork (ADR-006): its presence says the store.* methods are there. */
+    store_status_t st;
+    if (store_status(&st) == STORE_OK) {
+        cJSON *store = cJSON_AddObjectToObject(res, "store");
+        cJSON_AddNumberToObject(store, "messages", st.messages);
+        cJSON_AddNumberToObject(store, "used", (double)st.used);
+        cJSON_AddNumberToObject(store, "capacity", (double)st.capacity);
+        cJSON_AddBoolToObject(store, "full", st.full);
     }
 
     send_rpc_result(has_id, id_num, res);
@@ -1228,6 +1354,11 @@ static void handle_rpc_stream_stop(bool has_id, double id_num, const cJSON *para
         send_rpc_result(has_id, id_num, cJSON_CreateObject());
         return;
     }
+    if (s_store_read.active && s_store_read.stream_id == id) {
+        end_store_read(false, "stopped");
+        send_rpc_result(has_id, id_num, cJSON_CreateObject());
+        return;
+    }
     send_rpc_error(has_id, id_num, "not_found", "stream not found");
 }
 
@@ -1274,6 +1405,214 @@ static void handle_rpc_display_set(bool has_id, double id_num, const cJSON *para
     note_activity();
     render_display_state();
     send_rpc_result(has_id, id_num, cJSON_CreateObject());
+}
+
+/* --- store.* (fork, VoiceStick ADR-006): sync the stored messages --- */
+
+/* A message id from params[key]: 1..STORE_MAX_ID. */
+static bool store_id_param(const cJSON *params, const char *key, uint32_t *out)
+{
+    uint64_t v = 0;
+    if (!json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, key), &v) || v == 0 || v > STORE_MAX_ID) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* True, after answering the RPC, when the store cannot be used now. */
+static bool store_rpc_refused(bool has_id, double id_num, bool writes)
+{
+    if (!store_ready()) {
+        send_rpc_error(has_id, id_num, "unsupported", "no message store");
+        return true;
+    }
+    if (writes && (s_audio_stream.capturing || local_capture_busy() || s_ota_updating || voice_ble_ota_is_active())) {
+        send_rpc_error(has_id, id_num, "busy", "recording or updating");
+        return true;
+    }
+    return false;
+}
+
+static void handle_rpc_store_list(bool has_id, double id_num, const cJSON *params)
+{
+    uint64_t after = 0;
+    const cJSON *after_item = cJSON_IsObject(params) ? cJSON_GetObjectItemCaseSensitive(params, "after_id") : NULL;
+    if ((params && !cJSON_IsObject(params)) ||
+        (after_item && (!json_exact_uint(after_item, &after) || after > STORE_MAX_ID))) {
+        send_rpc_error(has_id, id_num, "invalid_params", "after_id must be a message id");
+        return;
+    }
+    if (store_rpc_refused(has_id, id_num, false)) {
+        return;
+    }
+    store_info_t *infos = calloc(STORE_LIST_PAGE, sizeof(*infos));
+    if (!infos) {
+        send_rpc_error(has_id, id_num, "internal", "no memory");
+        return;
+    }
+    size_t count = 0;
+    bool more = false;
+    store_status_t st;
+    const store_result_t r = store_list((uint32_t)after, infos, STORE_LIST_PAGE, &count, &more);
+    if (r != STORE_OK || store_status(&st) != STORE_OK) {
+        free(infos);
+        send_rpc_error(has_id, id_num, "internal", "store unreadable");
+        return;
+    }
+    cJSON *res = cJSON_CreateObject();
+    cJSON *list = cJSON_AddArrayToObject(res, "messages");
+    for (size_t i = 0; i < count; ++i) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddNumberToObject(m, "id", infos[i].id);
+        cJSON_AddNumberToObject(m, "bytes", (double)infos[i].bytes);
+        if (infos[i].valid) {
+            cJSON_AddNumberToObject(m, "started_ms", infos[i].started_ms);
+            cJSON_AddNumberToObject(m, "frames", infos[i].frames);
+            cJSON_AddNumberToObject(m, "flags", infos[i].flags);
+            cJSON_AddNumberToObject(m, "gesture", infos[i].gesture);
+        } else {
+            cJSON_AddBoolToObject(m, "damaged", true);
+        }
+        cJSON_AddItemToArray(list, m);
+    }
+    free(infos);
+    cJSON_AddNumberToObject(res, "total", st.messages);
+    cJSON_AddNumberToObject(res, "used", (double)st.used);
+    cJSON_AddNumberToObject(res, "capacity", (double)st.capacity);
+    cJSON_AddBoolToObject(res, "full", st.full);
+    /* The reply must fit one control message: drop entries from the end until it does. */
+    for (;;) {
+        char *printed = cJSON_PrintUnformatted(res);
+        const size_t len = printed ? strlen(printed) : 0;
+        cJSON_free(printed);
+        if (len + 48 <= VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES || cJSON_GetArraySize(list) <= 1) {
+            break;
+        }
+        cJSON_DeleteItemFromArray(list, cJSON_GetArraySize(list) - 1);
+        more = true;
+    }
+    cJSON_AddBoolToObject(res, "more", more);
+    send_rpc_result(has_id, id_num, res);
+}
+
+static void handle_rpc_store_read(bool has_id, double id_num, const cJSON *params)
+{
+    uint32_t id = 0;
+    uint64_t offset = 0;
+    const cJSON *offset_item = cJSON_IsObject(params) ? cJSON_GetObjectItemCaseSensitive(params, "offset") : NULL;
+    if (!cJSON_IsObject(params) || !store_id_param(params, "id", &id) ||
+        (offset_item && !json_exact_uint(offset_item, &offset))) {
+        send_rpc_error(has_id, id_num, "invalid_params", "id required, offset optional");
+        return;
+    }
+    if (store_rpc_refused(has_id, id_num, true)) {
+        return;
+    }
+    if (!voice_ble_is_ready()) {
+        send_rpc_error(has_id, id_num, "busy", "subscribe to stream_tx first");
+        return;
+    }
+    if (voice_ble_store_payload_max() == 0) {
+        send_rpc_error(has_id, id_num, "busy", "exchange a larger MTU first");
+        return;
+    }
+    uint64_t size = 0;
+    const int fd = store_open_message(id, &size);
+    if (fd < 0) {
+        const bool missing = errno == ENOENT;
+        send_rpc_error(has_id, id_num, missing ? "not_found" : "internal",
+                       missing ? "no stored message with that id" : "cannot open the message");
+        return;
+    }
+    if (offset > size || size > UINT32_MAX) {
+        close(fd);
+        send_rpc_error(has_id, id_num, "invalid_params", "offset past the end");
+        return;
+    }
+    if (offset && lseek(fd, (off_t)offset, SEEK_SET) != (off_t)offset) {
+        close(fd);
+        send_rpc_error(has_id, id_num, "internal", "cannot seek");
+        return;
+    }
+    end_store_read(true, "replaced");
+    s_store_read.fd = fd;
+    s_store_read.id = id;
+    s_store_read.size = (uint32_t)size;
+    s_store_read.offset = (uint32_t)offset;
+    s_store_read.started = false;
+    s_store_read.pending = false;
+    s_store_read.frames = 0;
+    s_store_read.started_us = esp_timer_get_time();
+    s_store_read.stream_id = alloc_stream_id();
+    s_store_read.active = true;
+    ESP_LOGI(TAG, "store.read %08" PRIu32 " stream=%u from %" PRIu32 " of %" PRIu32 " bytes", id,
+             s_store_read.stream_id, s_store_read.offset, s_store_read.size);
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "stream_id", s_store_read.stream_id);
+    cJSON_AddNumberToObject(res, "id", id);
+    cJSON_AddNumberToObject(res, "bytes", (double)size);
+    cJSON_AddNumberToObject(res, "offset", (double)offset);
+    send_rpc_result(has_id, id_num, res);
+    /* The frames follow the reply, from the app task loop. */
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    update_ble_link_speed();
+}
+
+static bool parse_sha256_hex(const char *hex, uint8_t out[STORE_SHA256_LEN])
+{
+    if (!hex || strlen(hex) != 2 * STORE_SHA256_LEN) {
+        return false;
+    }
+    for (size_t i = 0; i < 2 * STORE_SHA256_LEN; ++i) {
+        const char c = hex[i];
+        const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                    : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (v < 0) {
+            return false;
+        }
+        out[i / 2] = (uint8_t)(i % 2 ? (out[i / 2] << 4) | v : v);
+    }
+    return true;
+}
+
+static void handle_rpc_store_delete(bool has_id, double id_num, const cJSON *params)
+{
+    uint32_t id = 0;
+    uint64_t bytes = 0;
+    uint8_t digest[STORE_SHA256_LEN];
+    if (!cJSON_IsObject(params) || !store_id_param(params, "id", &id) ||
+        !json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "bytes"), &bytes) ||
+        !parse_sha256_hex(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "sha256")), digest)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "id, bytes and sha256 (64 hex digits) required");
+        return;
+    }
+    if (store_rpc_refused(has_id, id_num, true)) {
+        return;
+    }
+    if (s_store_read.active && s_store_read.id == id) {
+        send_rpc_error(has_id, id_num, "busy", "the message is being read");
+        return;
+    }
+    const store_result_t r = store_delete(id, bytes, digest);
+    store_status_t st;
+    if (r == STORE_OK && store_status(&st) == STORE_OK) {
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddNumberToObject(res, "id", id);
+        cJSON_AddNumberToObject(res, "total", st.messages);
+        cJSON_AddBoolToObject(res, "full", st.full);
+        send_rpc_result(has_id, id_num, res);
+    } else if (r == STORE_OK) {
+        send_rpc_result(has_id, id_num, cJSON_CreateObject());
+    } else if (r == STORE_NOT_FOUND) {
+        send_rpc_error(has_id, id_num, "not_found", "no stored message with that id");
+    } else if (r == STORE_MISMATCH) {
+        send_rpc_error(has_id, id_num, "mismatch", "bytes or sha256 differ from the stored message: kept");
+    } else {
+        send_rpc_error(has_id, id_num, "internal", store_result_name(r));
+    }
 }
 
 static void handle_control_rpc(const char *json)
@@ -1383,6 +1722,12 @@ static void handle_control_rpc(const char *json)
         send_rpc_result(has_id, id_num, settings_json());
     } else if (strcmp(method, "settings.set") == 0) {
         handle_rpc_settings_set(has_id, id_num, params);
+    } else if (strcmp(method, "store.list") == 0) {
+        handle_rpc_store_list(has_id, id_num, params);
+    } else if (strcmp(method, "store.read") == 0) {
+        handle_rpc_store_read(has_id, id_num, params);
+    } else if (strcmp(method, "store.delete") == 0) {
+        handle_rpc_store_delete(has_id, id_num, params);
     } else {
         send_rpc_error(has_id, id_num, "unsupported", "unknown method");
     }
@@ -1464,7 +1809,7 @@ static void handle_button_event(const app_event_t *event)
 static void enter_deep_sleep(bool low_battery)
 {
     if (s_ota_updating || voice_ble_ota_is_active() ||
-        ((s_imu_stream.active || s_pairing_open) && !low_battery)) {
+        ((s_imu_stream.active || s_pairing_open || s_store_read.active) && !low_battery)) {
         restart_deep_sleep_timer();
         return;
     }
@@ -1685,6 +2030,12 @@ static void app_event_task(void *arg)
                 if (nop_wait < wait) {
                     wait = nop_wait;
                 }
+            }
+        }
+        if (s_store_read.active) {
+            const TickType_t read_wait = pump_store_read();
+            if (read_wait < wait) {
+                wait = read_wait;
             }
         }
 

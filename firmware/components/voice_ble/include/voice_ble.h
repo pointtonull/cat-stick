@@ -16,6 +16,7 @@
 #define VOICE_BLE_TYPE_AUDIO_OUT     0x02
 #define VOICE_BLE_TYPE_IMU           0x03
 #define VOICE_BLE_TYPE_INPUT         0x04
+#define VOICE_BLE_TYPE_STORE_DATA    0x05 /* fork: a stored message read by store.read */
 #define VOICE_BLE_TYPE_CONTROL_JSON  0x10
 #define VOICE_BLE_TYPE_CONTROL_CHUNK 0x1F
 
@@ -79,6 +80,13 @@ esp_err_t voice_ble_send_imu(uint16_t stream_id, uint16_t seq, uint32_t timestam
 esp_err_t voice_ble_send_input(uint16_t stream_id, uint16_t seq, uint32_t timestamp_ms,
                                uint32_t buttons_mask);
 esp_err_t voice_ble_send_nop(void);
+/* One slice of a stored message (store.read, VoiceStick ADR-006): 20-byte header
+ * (stream id, flags START/END, message id, offset, length), then the bytes.
+ * ESP_ERR_NO_MEM when the link is congested: send the same slice again later. */
+esp_err_t voice_ble_send_store_data(uint16_t stream_id, uint8_t flags, uint32_t message_id, uint32_t offset,
+                                    const uint8_t *payload, size_t len);
+/* The most bytes one store_data frame carries on this link, 0 when not connected. */
+size_t voice_ble_store_payload_max(void);
 uint32_t voice_ble_last_tx_ms(void);
 
 /* BLE link parameter management */

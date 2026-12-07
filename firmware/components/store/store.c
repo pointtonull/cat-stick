@@ -1,8 +1,12 @@
 #include "store.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "esp_littlefs.h"
 #include "esp_log.h"
@@ -12,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "psa/crypto.h"
 #include "sdkconfig.h"
 
 #define STORE_PARTITION_LABEL "storage"
@@ -25,6 +30,8 @@
 /* fsync every 32 frames: a reset loses at most about 1.9 s of audio. */
 #define STORE_SYNC_EVERY 32
 #define STORE_LOCK_MS 2000
+/* The read buffer for the hash before a delete: one LittleFS block. */
+#define STORE_HASH_BUF STORE_FS_BLOCK
 
 static const char *TAG = "store";
 
@@ -45,6 +52,8 @@ const char *store_result_name(store_result_t r)
     case STORE_EMPTY: return "empty";
     case STORE_NOT_READY: return "not_ready";
     case STORE_BAD_ARG: return "bad_arg";
+    case STORE_NOT_FOUND: return "not_found";
+    case STORE_MISMATCH: return "mismatch";
     }
     return "?";
 }
@@ -191,6 +200,11 @@ esp_err_t store_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
+    /* IDF starts PSA Crypto at boot; a second call only says so. */
+    const psa_status_t psa = psa_crypto_init();
+    if (psa != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "psa_crypto_init: %d (store.delete will fail)", (int)psa);
+    }
     const int64_t started_us = esp_timer_get_time();
     esp_err_t err = mount();
     if (err != ESP_OK) {
@@ -244,6 +258,7 @@ store_result_t store_status(store_status_t *out)
     out->capacity = capacity(total);
     out->used = used;
     out->next_id = s_next_id;
+    out->full = out->used + STORE_START_MIN_FREE > out->capacity;
     return STORE_OK;
 }
 
@@ -351,4 +366,106 @@ void store_close_open(void)
     }
     (void)commit_locked(NULL, "closed early");
     unlock();
+}
+
+store_result_t store_list(uint32_t after_id, store_info_t *out, size_t max, size_t *count, bool *more)
+{
+    *count = 0;
+    *more = false;
+    if (!s_mounted) {
+        return STORE_NOT_READY;
+    }
+    uint32_t ids[STORE_LIST_MAX];
+    size_t found = 0;
+    store_result_t r = store_list_ids(STORE_BASE_PATH, after_id, ids, max < STORE_LIST_MAX ? max : STORE_LIST_MAX,
+                                      &found, more);
+    for (size_t i = 0; r == STORE_OK && i < found; ++i) {
+        r = store_message_info(STORE_BASE_PATH, ids[i], &out[*count]);
+        if (r == STORE_NOT_FOUND) {
+            r = STORE_OK; /* gone since the directory was read */
+        } else if (r == STORE_OK) {
+            ++*count;
+        }
+    }
+    return r;
+}
+
+store_result_t store_info(uint32_t id, store_info_t *out)
+{
+    if (!s_mounted) {
+        memset(out, 0, sizeof(*out));
+        return STORE_NOT_READY;
+    }
+    return store_message_info(STORE_BASE_PATH, id, out);
+}
+
+int store_open_message(uint32_t id, uint64_t *size)
+{
+    char path[STORE_PATH_MAX];
+    if (!s_mounted || !store_path(path, sizeof(path), STORE_BASE_PATH, id, STORE_EXT_DONE)) {
+        errno = ENOENT;
+        return -1;
+    }
+    const int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (fd >= 0 && size) {
+        *size = (uint64_t)st.st_size;
+    }
+    return fd;
+}
+
+static bool sha_update(void *ctx, const uint8_t *data, size_t len)
+{
+    return psa_hash_update(ctx, data, len) == PSA_SUCCESS;
+}
+
+static bool sha_finish(void *ctx, uint8_t digest[STORE_SHA256_LEN])
+{
+    size_t len = 0;
+    return psa_hash_finish(ctx, digest, STORE_SHA256_LEN, &len) == PSA_SUCCESS && len == STORE_SHA256_LEN;
+}
+
+store_result_t store_delete(uint32_t id, uint64_t bytes, const uint8_t sha256[STORE_SHA256_LEN])
+{
+    if (!s_mounted) {
+        return STORE_NOT_READY;
+    }
+    uint8_t *buf = malloc(STORE_HASH_BUF);
+    if (!buf) {
+        return STORE_IO;
+    }
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+    store_result_t r = STORE_IO;
+    if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "message %08" PRIu32 " not deleted: no SHA-256", id);
+        goto out;
+    }
+    const store_hasher_t hasher = {.ctx = &op, .update = sha_update, .finish = sha_finish};
+    if (!lock()) {
+        goto out;
+    }
+    const int64_t started_us = esp_timer_get_time();
+    r = store_delete_checked(STORE_BASE_PATH, id, bytes, sha256, &hasher, buf, STORE_HASH_BUF);
+    const int err = errno;
+    const long long ms = (long long)((esp_timer_get_time() - started_us) / 1000);
+    if (r == STORE_OK) {
+        s_messages = s_messages ? s_messages - 1 : 0;
+        s_message_bytes = s_message_bytes > bytes ? s_message_bytes - bytes : 0;
+    }
+    unlock();
+    if (r == STORE_OK) {
+        ESP_LOGI(TAG, "message %08" PRIu32 " deleted after sync: bytes=%" PRIu64 " check=%lldms", id, bytes, ms);
+    } else if (r == STORE_IO) {
+        ESP_LOGE(TAG, "message %08" PRIu32 " not deleted: io errno=%d", id, err);
+    } else {
+        ESP_LOGW(TAG, "message %08" PRIu32 " not deleted: %s (check=%lldms)", id, store_result_name(r), ms);
+    }
+out:
+    psa_hash_abort(&op);
+    free(buf);
+    return r;
 }
