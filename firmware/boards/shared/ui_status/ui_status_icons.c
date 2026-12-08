@@ -2,10 +2,13 @@
 
 #include <string.h>
 
-#define CAT_ICON_SIZE 112
-#define CAT_ICON_STRIDE (CAT_ICON_SIZE * 4)
-#define CAT_ICON_DATA_SIZE (CAT_ICON_SIZE * CAT_ICON_STRIDE)
-#define CAT_ICON_TOP_Y 42
+// A full-width frame from under the status bar (screen y 26) to y 172, just above the status label.
+// host/cat_closeups.py writes the assets at this size; its tests check these two numbers.
+#define CAT_ICON_W 135
+#define CAT_ICON_H 146
+#define CAT_ICON_STRIDE (CAT_ICON_W * 4)
+#define CAT_ICON_DATA_SIZE (CAT_ICON_H * CAT_ICON_STRIDE)
+#define CAT_ICON_TOP_Y 18 // below the screen's 8 px padding
 
 extern const uint8_t cat_pairing_start[] asm("_binary_cat_pairing_argb8888_bin_start");
 extern const uint8_t cat_ready_start[] asm("_binary_cat_ready_argb8888_bin_start");
@@ -18,8 +21,8 @@ static const lv_image_dsc_t s_cat_pairing = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_pairing_start,
@@ -29,8 +32,8 @@ static const lv_image_dsc_t s_cat_ready = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_ready_start,
@@ -40,8 +43,8 @@ static const lv_image_dsc_t s_cat_listening = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_listening_start,
@@ -51,8 +54,8 @@ static const lv_image_dsc_t s_cat_thinking = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_thinking_start,
@@ -62,8 +65,8 @@ static const lv_image_dsc_t s_cat_resting = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_resting_start,
@@ -73,8 +76,8 @@ static const lv_image_dsc_t s_cat_error = {
     .header.magic = LV_IMAGE_HEADER_MAGIC,
     .header.cf = LV_COLOR_FORMAT_ARGB8888,
     .header.flags = 0,
-    .header.w = CAT_ICON_SIZE,
-    .header.h = CAT_ICON_SIZE,
+    .header.w = CAT_ICON_W,
+    .header.h = CAT_ICON_H,
     .header.stride = CAT_ICON_STRIDE,
     .data_size = CAT_ICON_DATA_SIZE,
     .data = cat_error_start,
@@ -101,14 +104,23 @@ static const lv_image_dsc_t *get_scene_image(ui_status_icon_scene_t scene)
     return &s_cat_ready;
 }
 
-void ui_status_icons_create(ui_status_icons_t *icons, lv_obj_t *screen)
+void ui_status_icons_create(ui_status_icons_t *icons, lv_obj_t *screen, bool compact)
 {
     memset(icons, 0, sizeof(*icons));
 
     icons->root = lv_image_create(screen);
     lv_obj_remove_style_all(icons->root);
+    // Wider than the padded screen: floating keeps it out of the scroll size, so no scrollbar appears.
+    lv_obj_add_flag(icons->root, LV_OBJ_FLAG_FLOATING);
     lv_image_set_src(icons->root, &s_cat_pairing);
-    lv_obj_align(icons->root, LV_ALIGN_TOP_MID, 0, CAT_ICON_TOP_Y);
+    if (compact) {
+        // Drawn 56 px tall, centred at screen y 55, where the stock 112 px cat at half scale sat.
+        lv_image_set_pivot(icons->root, CAT_ICON_W / 2, CAT_ICON_H / 2);
+        lv_image_set_scale(icons->root, LV_SCALE_NONE * 56 / CAT_ICON_H);
+        lv_obj_align(icons->root, LV_ALIGN_TOP_MID, 0, 47 - CAT_ICON_H / 2);
+    } else {
+        lv_obj_align(icons->root, LV_ALIGN_TOP_MID, 0, CAT_ICON_TOP_Y);
+    }
 }
 
 void ui_status_icons_stop_anim(ui_status_icons_t *icons)

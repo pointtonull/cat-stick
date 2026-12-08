@@ -227,12 +227,7 @@ static void create_status_ui(int width)
     lv_obj_align(s_ble_dot, LV_ALIGN_TOP_LEFT, 0, 6);
 
     create_battery_ui(s_screen);
-    ui_status_icons_create(&s_icons, s_screen);
-    if (s_compact) {
-        lv_image_set_pivot(s_icons.root, 56, 56);
-        lv_image_set_scale(s_icons.root, LV_SCALE_NONE / 2);
-        lv_obj_align(s_icons.root, LV_ALIGN_TOP_MID, 0, -9);
-    }
+    ui_status_icons_create(&s_icons, s_screen, s_compact);
 
     s_status_label = lv_label_create(s_screen);
     lv_label_set_text(s_status_label, "Booting");

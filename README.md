@@ -15,8 +15,9 @@ What the fork adds to Voice Stick 0.6.4:
   and SHA-256. They are documented in [docs/protocol.md](docs/protocol.md).
 - **Wake and sync:** the click that wakes the stick from deep sleep starts a recording. While a message is waiting,
   the stick wakes every hour and advertises for about 10 s so a host can sync it.
-- **Close-up cats:** the six status icons show the cat's face at about twice the size, in a circle, with the
-  state's sign (Bluetooth, thought bubble, zzz, "!") as a badge, so they read on the 1.14" screen.
+- **Close-up cats:** the six status icons show the cat's face across the full width of the screen, at about 2.6
+  times the size, fading out above the status text, with the state's sign (Bluetooth, thought bubble, zzz, "!") as a
+  badge, so they read on the 1.14" screen.
 - **Host tools** in [host/](host/): `fw.py` builds in Espressif's `espressif/idf:release-v6.1` Docker image, `stick.py`
   does app-only flashing with esptool (the BLE pairing in `nvs` is kept), `store_dump.py` reads a dump of the store,
   and `store_sync.py` and `adv_watch.py` talk to the stick over BLE. The last two need the `vs` client, which is not

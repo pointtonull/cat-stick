@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Reframe the status cats as round close-ups with their state's sign as a badge.
+"""Reframe the status cats as full-width close-ups with their state's sign as a badge.
 
     host/cat_closeups.py                 rewrite firmware/boards/shared/ui_status/assets/cat_*_argb8888.bin
     host/cat_closeups.py --png DIR       also write each icon as DIR/cat_<state>.png, to look at
 
-The stock icons show the whole cat at 112x112, small on the StickS3's 1.14" screen. This crops each
-one to the cat's face, enlarges it about 2x into the same 112x112 frame, clips it to a circle, and
-pastes the sign that the crop cuts off (Bluetooth, thought bubble, zzz, "!") back at 1x in the top
-right corner. Recording keeps its headphones inside the crop; Ready needs no sign.
+The stock icons show the whole cat at 112x112, small on the StickS3's 1.14" screen. This keeps only
+the cat (the sticker's signs, sound waves and bubbles are cut away), enlarges its face about 2.6x into
+a 135x146 frame that spans the screen's width from under the status bar to just above the status
+label, fades the frame's top and bottom edges into the background, and pastes the sign the crop cuts
+off (Bluetooth, thought bubble, zzz, "!") back at 1.25x in the top right corner. Recording keeps its
+headphones inside the crop; Ready needs no sign. The frame size must match CAT_ICON_W and CAT_ICON_H
+in ui_status_icons.c.
 
 The source is always the stock art as committed upstream (the fork's base commit, read with `git show`),
 so running this again gives the same bytes. Upstream never published the larger sprite sheet the icons
@@ -19,15 +22,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
-SIZE = 112
+SIZE = 112  # the stock icons' side
+W, H = 135, 146  # the frame: the screen's width, from y 26 (under the status bar) to y 172
 REPO = Path(__file__).resolve().parent.parent
 ASSETS = "firmware/boards/shared/ui_status/assets"
 STOCK = "8a76198e562f14295e9d8cddb8f62c6e667c74cd"  # upstream firmware-m5stack_stick_s3-v0.6.4, the base of this fork
 STATES = ("pairing", "ready", "listening", "thinking", "resting", "error")
 
-# Square crop of the stock icon, in its pixels: left, top, side.
+# The face in the stock icon, in its pixels: left, top, side. The frame is centred on it and its
+# width is `side` stock pixels.
 CROPS = {
     "pairing": (37, 33, 52),
     "ready": (21, 25, 52),
@@ -37,13 +42,30 @@ CROPS = {
     "error": (18, 37, 52),
 }
 
-# The sign cut out of the stock icon (left, top, right, bottom, mask shape) and where it goes (x, y).
-CUES = {
-    "pairing": ((18, 9, 47, 38), "ellipse", (82, 0)),
-    "thinking": ((10, 1, 52, 35), "ellipse", (70, 0)),
-    "resting": ((62, 3, 92, 39), "rect", (82, 0)),
-    "error": ((74, 5, 103, 34), "ellipse", (83, 0)),
+# Stock art that touches the cat's outline and so survives the flood fill: the Bluetooth sign, the
+# sound waves, the thought bubble's trail, Ready's ring. "green" clears greenish pixels inside the box.
+ERASE = {
+    "pairing": [("rect", (0, 0, 111, 28)), ("rect", (0, 0, 36, 55)), ("rect", (0, 0, 46, 32))],
+    "ready": [("ellipse", (70, 64, 102, 99)), ("green", (66, 60, 111, 111))],
+    "listening": [("rect", (0, 38, 20, 70)), ("rect", (94, 38, 111, 70))],
+    "thinking": [
+        ("rect", (0, 0, 43, 33)),
+        ("rect", (43, 0, 52, 26)),
+        ("ellipse", (33, 32, 43, 45)),
+        ("rect", (20, 33, 34, 41)),
+    ],
 }
+
+# The sign cut out of the stock icon (left, top, right, bottom) and its mask shape.
+CUES = {
+    "pairing": ((18, 9, 47, 38), "ellipse"),
+    "thinking": ((10, 1, 52, 35), "ellipse"),
+    "resting": ((62, 3, 92, 39), "rect"),
+    "error": ((74, 5, 103, 34), "ellipse"),
+}
+BADGE_SCALE = 1.25
+BADGE_MARGIN = 2
+FADE_TOP, FADE_BOTTOM = 6, 22  # rows over which the frame fades into the background
 
 
 def stock_icon(state: str) -> Image.Image:
@@ -54,11 +76,11 @@ def stock_icon(state: str) -> Image.Image:
     return Image.frombytes("RGBA", (SIZE, SIZE), raw, "raw", "BGRA")
 
 
-def ellipse_mask(size: tuple[int, int], inset: int = 0) -> Image.Image:
-    """Antialiased ellipse filling `size`, drawn at 4x; `inset` is in those 4x pixels."""
+def ellipse_mask(size: tuple[int, int]) -> Image.Image:
+    """Antialiased ellipse filling `size`, drawn at 4x."""
     w, h = size
     big = Image.new("L", (w * 4, h * 4), 0)
-    ImageDraw.Draw(big).ellipse((inset, inset, w * 4 - 1 - inset, h * 4 - 1 - inset), fill=255)
+    ImageDraw.Draw(big).ellipse((0, 0, w * 4 - 1, h * 4 - 1), fill=255)
     return big.resize((w, h), Image.Resampling.LANCZOS)
 
 
@@ -70,16 +92,57 @@ def masked(image: Image.Image, mask: Image.Image) -> Image.Image:
     return out
 
 
+def cat_only(stock: Image.Image, state: str) -> Image.Image:
+    """The sticker blob under the face (the cat), without the signs, waves and bubbles around it."""
+    left, top, side = CROPS[state]
+    solid = stock.getchannel("A").point(lambda a: 255 if a > 24 else 0)
+    ImageDraw.floodfill(solid, (left + side // 2, top + side // 2), 128)
+    keep = solid.point(lambda v: 255 if v == 128 else 0).filter(ImageFilter.MaxFilter(5))
+    draw = ImageDraw.Draw(keep)
+    for shape, (x0, y0, x1, y1) in ERASE.get(state, ()):
+        if shape == "green":
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    r, g, b, _a = stock.getpixel((x, y))
+                    if g > r - 8 and g > b:
+                        keep.putpixel((x, y), 0)
+        elif shape == "rect":
+            draw.rectangle((x0, y0, x1, y1), fill=0)
+        else:
+            draw.ellipse((x0, y0, x1, y1), fill=0)
+    return masked(stock, keep)
+
+
+def fade(icon: Image.Image) -> Image.Image:
+    """Smoothstep the alpha to 0 over the top FADE_TOP and bottom FADE_BOTTOM rows."""
+    ramp = Image.new("L", icon.size, 255)
+    for y in range(icon.height):
+        t = 1.0
+        if y >= icon.height - FADE_BOTTOM:
+            t = (icon.height - 1 - y) / FADE_BOTTOM
+        elif y < FADE_TOP:
+            t = (y + 1) / FADE_TOP
+        ramp.paste(round(255 * t * t * (3 - 2 * t)), (0, y, icon.width, y + 1))
+    return masked(icon, ramp)
+
+
 def closeup(stock: Image.Image, state: str) -> Image.Image:
     left, top, side = CROPS[state]
-    face = stock.crop((left, top, left + side, top + side)).resize((SIZE, SIZE), Image.Resampling.LANCZOS)
-    icon = masked(face, ellipse_mask((SIZE, SIZE), inset=2))
+    cx, cy = left + side / 2, top + side / 2
+    sw, sh = side, side * H / W
+    # Pad the cat so a frame reaching past the stock icon's edge stays transparent there.
+    canvas = Image.new("RGBA", (SIZE * 3, SIZE * 3), (0, 0, 0, 0))
+    canvas.alpha_composite(cat_only(stock, state), (SIZE, SIZE))
+    box = (cx - sw / 2 + SIZE, cy - sh / 2 + SIZE, cx + sw / 2 + SIZE, cy + sh / 2 + SIZE)
+    icon = fade(canvas.resize((W, H), Image.Resampling.LANCZOS, box=box))
     if state in CUES:
-        box, shape, at = CUES[state]
-        cue = stock.crop(box)
+        cue_box, shape = CUES[state]
+        cue = stock.crop(cue_box)
         if shape == "ellipse":
             cue = masked(cue, ellipse_mask(cue.size))
-        icon.alpha_composite(cue, at)
+        size = (round(cue.width * BADGE_SCALE), round(cue.height * BADGE_SCALE))
+        cue = cue.resize(size, Image.Resampling.LANCZOS)
+        icon.alpha_composite(cue, (W - cue.width - BADGE_MARGIN, BADGE_MARGIN))
     return icon
 
 
