@@ -244,6 +244,8 @@ typedef struct {
 static RTC_NOINIT_ATTR boot_trace_t s_boot_trace;
 static esp_reset_reason_t s_reset_reason;
 static uint32_t s_wake_causes;
+/* Whether automatic light sleep is on: app_main turns it on, `debug.set` can turn it off until reboot. */
+static bool s_light_sleep;
 
 static esp_timer_handle_t s_inactivity_timer;
 static esp_timer_handle_t s_handshake_timer;
@@ -954,6 +956,44 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
     cJSON_AddBoolToObject(sleep, "connected", s_boot_trace.slept_connected);
     cJSON_AddBoolToObject(sleep, "low_battery", s_boot_trace.slept_low_battery);
     cJSON_AddNumberToObject(sleep, "uptime_s", s_boot_trace.slept_uptime_s);
+    send_rpc_result(has_id, id_num, res);
+}
+
+/* Test knobs, RAM only until reboot (VoiceStick ADR-017): `latency` (0-30) is the slave latency of the normal link
+ * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off. No params reads them. */
+static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
+{
+    const cJSON *latency_item = params ? cJSON_GetObjectItemCaseSensitive(params, "latency") : NULL;
+    const cJSON *sleep_item = params ? cJSON_GetObjectItemCaseSensitive(params, "light_sleep") : NULL;
+    uint64_t latency = 0;
+    if ((latency_item && (!json_exact_uint(latency_item, &latency) || latency > 30)) ||
+        (sleep_item && !cJSON_IsBool(sleep_item))) {
+        send_rpc_error(has_id, id_num, "invalid_params", "latency is an integer 0-30, light_sleep a boolean");
+        return;
+    }
+    if (sleep_item) {
+        const esp_pm_config_t pm_config = {
+            .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+            .min_freq_mhz = CONFIG_XTAL_FREQ,
+            .light_sleep_enable = cJSON_IsTrue(sleep_item),
+        };
+        const esp_err_t err = esp_pm_configure(&pm_config);
+        if (err != ESP_OK) {
+            send_rpc_error(has_id, id_num, "internal", esp_err_to_name(err));
+            return;
+        }
+        s_light_sleep = cJSON_IsTrue(sleep_item);
+    }
+    if (latency_item) {
+        voice_ble_set_slave_latency((unsigned)latency);
+    }
+    if (sleep_item || latency_item) {
+        ESP_LOGI(TAG, "debug.set latency=%u light_sleep=%d", voice_ble_slave_latency(), s_light_sleep);
+    }
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "latency", voice_ble_slave_latency());
+    cJSON_AddNumberToObject(res, "latency_default", CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY);
+    cJSON_AddBoolToObject(res, "light_sleep", s_light_sleep);
     send_rpc_result(has_id, id_num, res);
 }
 
@@ -1721,6 +1761,8 @@ static void handle_control_rpc(const char *json)
         handle_rpc_device_get_info(has_id, id_num);
     } else if (strcmp(method, "device.get_boot") == 0) {
         handle_rpc_device_get_boot(has_id, id_num);
+    } else if (strcmp(method, "debug.set") == 0) {
+        handle_rpc_debug_set(has_id, id_num, params);
     } else if (strcmp(method, "link.set_nop_window") == 0) {
         uint64_t interval = 0, lease = 0;
         const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, "interval_ms");
@@ -2549,6 +2591,7 @@ void app_main(void)
         .light_sleep_enable = true,
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
+    s_light_sleep = true;
 #endif
 
     if (s_woken_by_primary) {

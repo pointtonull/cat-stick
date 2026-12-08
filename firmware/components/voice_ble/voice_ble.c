@@ -56,10 +56,14 @@ static atomic_bool s_control_tx_subscribed;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static atomic_uint_least16_t s_link_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own_addr_type;
-/* The first control writes after each connection update are logged: a write the Mac sent right after the switch to
- * slave latency can reach the host only when the link closes (VoiceStick ADR-017). NimBLE host task only. */
-#define RX_LOG_AFTER_UPDATE 3
-static uint8_t s_rx_since_update = RX_LOG_AFTER_UPDATE;
+/* Per-link counters, logged at each disconnect, so a dropped link shows when its traffic last moved each way
+ * (VoiceStick ADR-017). The rx side is touched by the NimBLE host task only. */
+static uint32_t s_link_up_ms;
+static uint32_t s_link_rx_writes;
+static uint32_t s_link_last_rx_ms;
+static atomic_uint_least32_t s_link_tx_notifies;
+/* Slave latency asked for on the normal link: Kconfig's value at boot, `link.set_latency` changes it until reboot. */
+static atomic_uint s_slave_latency = CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY;
 static uint16_t s_stream_tx_attr_handle;
 static uint16_t s_control_tx_attr_handle;
 static uint16_t s_ota_state_attr_handle;
@@ -74,9 +78,15 @@ static voice_ble_ota_cb_t s_ota_cb;
 static atomic_bool s_ble_initialized;
 static atomic_uint_least32_t s_last_tx_ms;
 
+static uint32_t now_ms(void)
+{
+    return (uint32_t)((uint64_t)esp_timer_get_time() / 1000ULL);
+}
+
 static void record_tx_activity(void)
 {
-    atomic_store(&s_last_tx_ms, (uint32_t)((uint64_t)esp_timer_get_time() / 1000ULL));
+    atomic_store(&s_last_tx_ms, now_ms());
+    atomic_fetch_add(&s_link_tx_notifies, 1);
 }
 
 /* Control TX serialization and sequence tracking. */
@@ -694,11 +704,8 @@ static int control_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     const uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
-    if (s_rx_since_update < RX_LOG_AFTER_UPDATE) {
-        ++s_rx_since_update;
-        ESP_LOGI(TAG, "control rx %u bytes, write %u after the update, mbufs free=%d",
-                 len, s_rx_since_update, os_msys_num_free());
-    }
+    ++s_link_rx_writes;
+    s_link_last_rx_ms = now_ms();
     if (len == 0 || len > VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES + 8) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
@@ -956,6 +963,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         }
 
         s_link_handle = event->connect.conn_handle;
+        s_link_up_ms = now_ms();
+        s_link_rx_writes = 0;
+        s_link_last_rx_ms = s_link_up_ms;
+        atomic_store(&s_link_tx_notifies, 0);
+        atomic_store(&s_last_tx_ms, s_link_up_ms);
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(s_link_handle, &desc) != 0 ||
             (!s_pairing_open && !is_owner(&desc.peer_id_addr))) {
@@ -993,6 +1005,12 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         ble_npl_callout_stop(&s_link_security);
         const bool was_connected = s_connected;
         ESP_LOGI(TAG, "disconnected reason=%d", event->disconnect.reason);
+        const uint32_t down_ms = now_ms();
+        ESP_LOGI(TAG, "link summary: up %" PRIu32 " ms, %" PRIu32 " writes in (last %" PRIu32 " ms ago), %" PRIu32
+                 " notifies out (last %" PRIu32 " ms ago), mbufs free=%d",
+                 down_ms - s_link_up_ms, s_link_rx_writes, down_ms - s_link_last_rx_ms,
+                 (uint32_t)atomic_load(&s_link_tx_notifies), down_ms - (uint32_t)atomic_load(&s_last_tx_ms),
+                 os_msys_num_free());
         if (s_ota.active) {
             (void)esp_ota_abort(s_ota.handle);
             ota_clear_state();
@@ -1038,7 +1056,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONN_UPDATE: {
         struct ble_gap_conn_desc desc;
         int find_rc = ble_gap_conn_find(event->conn_update.conn_handle, &desc);
-        s_rx_since_update = 0;
         if (find_rc == 0) {
             ESP_LOGI(TAG, "conn updated: status=%d interval=%u latency=%u timeout=%u mbufs free=%d",
                      event->conn_update.status,
@@ -1780,8 +1797,18 @@ esp_err_t voice_ble_request_slow_interval(void)
     struct ble_l2cap_sig_update_params params = {
         .itvl_min = CONFIG_VOICE_STICK_BLE_ITVL_MIN_UNITS,
         .itvl_max = CONFIG_VOICE_STICK_BLE_ITVL_MAX_UNITS,
-        .slave_latency = CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY,
+        .slave_latency = (uint16_t)atomic_load(&s_slave_latency),
         .timeout_multiplier = 600,  /* 6 s */
     };
     return request_conn_params(CONN_ITVL_SLOW, &params, "normal");
+}
+
+unsigned voice_ble_slave_latency(void)
+{
+    return atomic_load(&s_slave_latency);
+}
+
+void voice_ble_set_slave_latency(unsigned latency)
+{
+    atomic_store(&s_slave_latency, latency);
 }

@@ -93,3 +93,7 @@ uint32_t voice_ble_last_tx_ms(void);
 esp_err_t voice_ble_request_fast_interval(void);
 esp_err_t voice_ble_request_slow_interval(void);
 void voice_ble_check_fast_interval(void);
+/* Slave latency of the normal link (0-30): Kconfig's value at boot; a change, kept in RAM until reboot, applies from
+ * the next normal-interval request, which every new link makes 3 s after it connects. */
+unsigned voice_ble_slave_latency(void);
+void voice_ble_set_slave_latency(unsigned latency);

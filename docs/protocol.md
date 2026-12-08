@@ -512,6 +512,20 @@ How this run started and how the previous one ended, so a host can tell after a 
 - `reset_reason` is ESP-IDF's `esp_reset_reason_t` for this run (1 power-on, 3 software, 4 panic, 5 interrupt watchdog, 6 task watchdog, 8 deep sleep, 9 brownout, 11 USB, 14 power glitch). `wakeup_causes` is the `esp_sleep_get_wakeup_causes()` bit mask (16 the timer, 8 an EXT1 button, 1 not a wake from deep sleep).
 - `boots`, `last_reset` and `last_sleep` live in RTC memory: they survive deep sleep and resets, and start again from zero after a power loss. `last_reset` is the last reset reason that was not a wake from deep sleep; `last_sleep` describes the most recent deep sleep: whether a host link was up when it began, whether it was the low-battery sleep, and the uptime before it.
 
+#### 10. `debug.set` *(fork, test knobs)*
+
+Changes power and link settings to compare link stability without a rebuild. Both are kept in RAM only: a reboot or deep sleep restores the build's values. Each param is optional; without params the method only reads them.
+
+```json
+{"id": 41, "method": "debug.set", "params": {"latency": 0, "light_sleep": false}}
+{"id": 41, "result": {"latency": 0, "latency_default": 30, "light_sleep": false}}
+```
+
+- `latency` (integer 0-30) is the `slave_latency` the board asks for on its normal link (see BLE Link Parameters; the build's value is `CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY`, 30). It applies from the next normal-interval request, which every new link makes 3 s after it connects; a link already past that keeps its parameters.
+- `light_sleep` (boolean) turns automatic light sleep on or off at once (`esp_pm_configure`); the build turns it on at boot.
+- A wrong type or range returns `invalid_params`; a failed power change returns `internal`.
+- At each disconnect the board logs a `link summary` line on its serial console: how long the link was up, how many control writes reached the host stack and how long before the end the last one did, how many notifications it handed to the stack and when the last one went, and the free mbufs.
+
 ---
 
 ### Output peripherals
