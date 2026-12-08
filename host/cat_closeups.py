@@ -38,7 +38,7 @@ STATES = ("pairing", "ready", "listening", "thinking", "resting", "error")
 CROPS = {
     "pairing": (37, 33, 52),
     "ready": (21, 25, 52),
-    "listening": (17, 33, 44),  # the head's left 60 %, the whole left headphone in view, the nose near the edge
+    "listening": (18.5, 31.5, 44),  # the head's left 60 %, the left headphone at the edge, the nose near the other
     "thinking": (33, 36, 52),
     "resting": (11, 50, 52),
     "error": (18, 37, 52),
@@ -98,7 +98,7 @@ def cat_only(stock: Image.Image, state: str) -> Image.Image:
     """The sticker blob under the face (the cat), without the signs, waves and bubbles around it."""
     left, top, side = CROPS[state]
     solid = stock.getchannel("A").point(lambda a: 255 if a > 24 else 0)
-    ImageDraw.floodfill(solid, (left + side // 2, top + side // 2), 128)
+    ImageDraw.floodfill(solid, (int(left + side // 2), int(top + side // 2)), 128)  # a crop may sit on a half pixel
     keep = solid.point(lambda v: 255 if v == 128 else 0).filter(ImageFilter.MaxFilter(5))
     draw = ImageDraw.Draw(keep)
     for shape, (x0, y0, x1, y1) in ERASE.get(state, ()):
