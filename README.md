@@ -1,3 +1,33 @@
+# CAT: Conversational Assistant Thingy
+
+CAT is a fork of [Voice Stick](https://github.com/78/voicestick) for the M5Stack StickS3. It records on its own,
+with no host connected, and keeps each message until a computer pulls it over BLE. Voice Stick itself streams
+audio to a desktop app while you hold the button. CAT is a personal project in early use. Only the StickS3 board
+is built and tested.
+
+What the fork adds to Voice Stick 0.6.4:
+
+- **Local trigger:** a press records even when no host is connected. Settings live in NVS.
+- **Event tones:** six tones on the StickS3's 1 W speaker. The amplifier is enabled through the PMIC's GPIO3.
+- **Message store:** each recording is a file in LittleFS on the `storage` partition, committed by rename and never
+  overwritten.
+- **Sync RPCs:** `store.list`, `store.read` and `store.delete` over BLE. A delete must quote the file's exact length
+  and SHA-256. They are documented in [docs/protocol.md](docs/protocol.md).
+- **Wake and sync:** the click that wakes the stick from deep sleep starts a recording. While a message is waiting,
+  the stick wakes every hour and advertises for about 10 s so a host can sync it.
+- **Host tools** in [host/](host/): `fw.py` builds in Espressif's `espressif/idf:release-v6.1` Docker image, `stick.py`
+  does app-only flashing with esptool (the BLE pairing in `nvs` is kept), `store_dump.py` reads a dump of the store,
+  and `store_sync.py` and `adv_watch.py` talk to the stick over BLE. The last two need the `vs` client, which is not
+  published yet. Run the tests with `python3 -m unittest discover -s host`.
+
+The base is upstream's `firmware-m5stack_stick_s3-v0.6.4` (commit `8a76198`). On the device the name is still
+Voice Stick: it advertises as `VS-XXXX`. Code comments and commit messages cite ADRs from the author's own
+decision log, which is not published. MIT licensed, with upstream's copyright kept in [LICENSE](LICENSE).
+
+Everything below is upstream's README, unchanged.
+
+---
+
 # Voice Stick
 
 English · [简体中文](README_ZH.md)
