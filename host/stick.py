@@ -110,7 +110,7 @@ def read_region(port, offset, size, out):
 
 
 def check_mac(port):
-    """Refuse to touch a stick that is not ours (Carlos's other devices share the USB bus)."""
+    """Refuse to touch a stick that is not ours (other devices may share the USB bus)."""
     cmd = [*ESPTOOL, "--port", port, "--after", "no-reset", "read-mac"]
     run = subprocess.run(cmd, capture_output=True, text=True)
     text = (run.stdout + run.stderr).lower()
