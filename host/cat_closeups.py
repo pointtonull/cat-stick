@@ -8,10 +8,10 @@ The stock icons show the whole cat at 112x112, small on the StickS3's 1.14" scre
 the cat (the sticker's signs, sound waves and bubbles are cut away), enlarges its face about 2.6x into
 a 135x196 frame that spans the screen's width from under the status bar to the screen's bottom
 padding, fades the frame's top edge and its lower part into the background (the status text is drawn
-over that fade), and pastes the sign the crop cuts
-off (Bluetooth, thought bubble, zzz, "!") back at 1.25x in the top right corner. Recording keeps its
-headphones inside the crop; Ready needs no sign. The frame size must match CAT_ICON_W and CAT_ICON_H
-in ui_status_icons.c.
+over that fade), and pastes the sign the crop cuts off (Bluetooth, thought bubble, zzz, "!") back at
+1.6x in the top right corner. Recording is framed closer still, about 3.1x on the left 60 % of its
+head, so its left headphone is its sign; Ready needs none. The frame size must match CAT_ICON_W and
+CAT_ICON_H in ui_status_icons.c.
 
 The source is always the stock art as committed upstream (the fork's base commit, read with `git show`),
 so running this again gives the same bytes. Upstream never published the larger sprite sheet the icons
@@ -38,7 +38,7 @@ STATES = ("pairing", "ready", "listening", "thinking", "resting", "error")
 CROPS = {
     "pairing": (37, 33, 52),
     "ready": (21, 25, 52),
-    "listening": (19, 18, 74),
+    "listening": (20, 33, 44),  # the head's left 60 %: the left headphone, the left eye, the nose at the edge
     "thinking": (33, 36, 52),
     "resting": (11, 50, 52),
     "error": (18, 37, 52),
@@ -65,7 +65,7 @@ CUES = {
     "resting": ((62, 3, 92, 39), "rect"),
     "error": ((74, 5, 103, 34), "ellipse"),
 }
-BADGE_SCALE = 1.25
+BADGE_SCALE = 1.6
 BADGE_MARGIN = 2
 FADE_TOP, FADE_BOTTOM = 6, 56  # rows over which the frame fades into the background
 

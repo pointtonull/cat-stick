@@ -38,6 +38,12 @@ static const char *TAG = "ui_status";
 #define LVGL_TASK_STACK_SIZE (5 * 1024)
 #define LVGL_TASK_PRIORITY 2
 
+// One dark palette for every scene; stock used it only while resting and a cream one otherwise.
+#define UI_COLOR_BG 0x1b2430
+#define UI_COLOR_TEXT 0xe8eef7
+#define UI_COLOR_MUTED 0xa8bad2
+#define UI_COLOR_HINT 0xdfe9f8
+
 #define LCD_BACKLIGHT_LEDC_MODE LEDC_LOW_SPEED_MODE
 #define LCD_BACKLIGHT_LEDC_TIMER LEDC_TIMER_0
 #define LCD_BACKLIGHT_LEDC_CHANNEL LEDC_CHANNEL_0
@@ -175,13 +181,12 @@ static void render_scene_locked(ui_status_icon_scene_t scene, const char *status
         lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 
-    const bool resting = scene == UI_STATUS_ICON_RESTING;
     const bool pairing = scene == UI_STATUS_ICON_PAIRING || scene == UI_STATUS_ICON_BOOT;
     const bool error = scene == UI_STATUS_ICON_ERROR;
-    lv_color_t bg = resting ? lv_color_hex(0x1b2430) : lv_color_hex(0xfff7ed);
-    lv_color_t text = resting ? lv_color_hex(0xe8eef7) : lv_color_hex(0x3f3440);
-    lv_color_t muted = resting ? lv_color_hex(0xa8bad2) : lv_color_hex(0x7f7180);
-    lv_color_t hint_color = resting ? lv_color_hex(0xdfe9f8) : muted;
+    lv_color_t bg = lv_color_hex(UI_COLOR_BG);
+    lv_color_t text = lv_color_hex(UI_COLOR_TEXT);
+    lv_color_t muted = lv_color_hex(UI_COLOR_MUTED);
+    lv_color_t hint_color = lv_color_hex(UI_COLOR_HINT);
     lv_color_t ble = error ? lv_color_hex(0xf97373) :
                      pairing ? lv_color_hex(0x8fb8ff) :
                      lv_color_hex(0x55c98a);
@@ -211,14 +216,14 @@ static void render_current_locked(void)
 static void create_status_ui(int width)
 {
     s_screen = lv_display_get_screen_active(s_display);
-    lv_obj_set_style_bg_color(s_screen, lv_color_hex(0xfff7ed), 0);
-    lv_obj_set_style_text_color(s_screen, lv_color_hex(0x3f3440), 0);
+    lv_obj_set_style_bg_color(s_screen, lv_color_hex(UI_COLOR_BG), 0);
+    lv_obj_set_style_text_color(s_screen, lv_color_hex(UI_COLOR_TEXT), 0);
     lv_obj_set_style_pad_all(s_screen, 8, 0);
 
     s_top_label = lv_label_create(s_screen);
     lv_label_set_text(s_top_label, s_device_name);
     lv_obj_set_style_text_font(s_top_label, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(s_top_label, lv_color_hex(0x7f7180), 0);
+    lv_obj_set_style_text_color(s_top_label, lv_color_hex(UI_COLOR_MUTED), 0);
     lv_label_set_long_mode(s_top_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_width(s_top_label, s_compact ? width - 81 : 66);
     lv_obj_align(s_top_label, LV_ALIGN_TOP_LEFT, 12, 4);
@@ -233,7 +238,7 @@ static void create_status_ui(int width)
     lv_label_set_text(s_status_label, "Booting");
     lv_obj_set_style_text_font(s_status_label,
                                s_compact ? &lv_font_montserrat_14 : &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_status_label, lv_color_hex(0x3f3440), 0);
+    lv_obj_set_style_text_color(s_status_label, lv_color_hex(UI_COLOR_TEXT), 0);
     lv_obj_set_width(s_status_label, width - 16);
     lv_obj_set_style_text_align(s_status_label, LV_TEXT_ALIGN_CENTER, 0);
     // Over the cat's faded lower part, 46 px above the hint's bottom as in stock, so a two-line hint fits.
@@ -246,7 +251,7 @@ static void create_status_ui(int width)
         lv_obj_set_style_text_font(s_hint_label, &lv_font_montserrat_10, 0);
     }
     lv_obj_set_style_text_align(s_hint_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(s_hint_label, lv_color_hex(0x7f7180), 0);
+    lv_obj_set_style_text_color(s_hint_label, lv_color_hex(UI_COLOR_HINT), 0);
     lv_label_set_text(s_hint_label, "Starting up");
     lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
 
