@@ -499,6 +499,19 @@ The board records on its own (`local_trigger`) and keeps each message in flash a
   - An unknown id returns `not_found`, which is also what the host gets when it retries a delete that already succeeded.
   - It answers `busy` while recording or updating, and while that message is being read.
 
+#### 9. `device.get_boot` *(fork)*
+
+How this run started and how the previous one ended, so a host can tell after a dropped link whether the stick reset or went to deep sleep. Takes no params.
+
+```json
+{"id": 40, "method": "device.get_boot"}
+{"id": 40, "result": {"reset_reason": 8, "wakeup_causes": 16, "uptime_ms": 81234, "boots": 12, "last_reset": 1,
+                      "last_sleep": {"connected": false, "low_battery": false, "uptime_s": 64}}}
+```
+
+- `reset_reason` is ESP-IDF's `esp_reset_reason_t` for this run (1 power-on, 3 software, 4 panic, 5 interrupt watchdog, 6 task watchdog, 8 deep sleep, 9 brownout, 11 USB, 14 power glitch). `wakeup_causes` is the `esp_sleep_get_wakeup_causes()` bit mask (16 the timer, 8 an EXT1 button, 1 not a wake from deep sleep).
+- `boots`, `last_reset` and `last_sleep` live in RTC memory: they survive deep sleep and resets, and start again from zero after a power loss. `last_reset` is the last reset reason that was not a wake from deep sleep; `last_sleep` describes the most recent deep sleep: whether a host link was up when it began, whether it was the low-battery sleep, and the uptime before it.
+
 ---
 
 ### Output peripherals

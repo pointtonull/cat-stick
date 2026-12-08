@@ -56,6 +56,10 @@ static atomic_bool s_control_tx_subscribed;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static atomic_uint_least16_t s_link_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own_addr_type;
+/* The first control writes after each connection update are logged: a write the Mac sent right after the switch to
+ * slave latency can reach the host only when the link closes (VoiceStick ADR-017). NimBLE host task only. */
+#define RX_LOG_AFTER_UPDATE 3
+static uint8_t s_rx_since_update = RX_LOG_AFTER_UPDATE;
 static uint16_t s_stream_tx_attr_handle;
 static uint16_t s_control_tx_attr_handle;
 static uint16_t s_ota_state_attr_handle;
@@ -690,6 +694,11 @@ static int control_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     const uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (s_rx_since_update < RX_LOG_AFTER_UPDATE) {
+        ++s_rx_since_update;
+        ESP_LOGI(TAG, "control rx %u bytes, write %u after the update, mbufs free=%d",
+                 len, s_rx_since_update, os_msys_num_free());
+    }
     if (len == 0 || len > VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES + 8) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
@@ -1029,10 +1038,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONN_UPDATE: {
         struct ble_gap_conn_desc desc;
         int find_rc = ble_gap_conn_find(event->conn_update.conn_handle, &desc);
+        s_rx_since_update = 0;
         if (find_rc == 0) {
-            ESP_LOGI(TAG, "conn updated: status=%d interval=%u latency=%u timeout=%u",
+            ESP_LOGI(TAG, "conn updated: status=%d interval=%u latency=%u timeout=%u mbufs free=%d",
                      event->conn_update.status,
-                     desc.conn_itvl, desc.conn_latency, desc.supervision_timeout);
+                     desc.conn_itvl, desc.conn_latency, desc.supervision_timeout, os_msys_num_free());
         } else {
             ESP_LOGI(TAG, "conn updated: status=%d (desc unavailable)",
                      event->conn_update.status);

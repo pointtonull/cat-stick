@@ -17,6 +17,7 @@
 #include "../common/rgb_effect_params.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -229,6 +230,21 @@ static esp_pm_lock_handle_t s_button_no_light_sleep;
 /* Each held button owns one reference to the same PM lock. */
 static bool s_button_pm_locked[MAX_BUTTONS];
 #endif
+/* How the previous run ended, kept in RTC memory through deep sleep and soft resets (a power loss clears it), so a
+ * host can tell after a dropped link whether the stick reset or slept: `device.get_boot` (VoiceStick ADR-017). */
+#define BOOT_TRACE_MAGIC 0x43415431u /* "CAT1" */
+typedef struct {
+    uint32_t magic;
+    uint32_t boots;          /* since the record was last cleared */
+    int32_t last_reset;      /* the last esp_reset_reason() that was not a wake from deep sleep */
+    uint32_t slept_uptime_s; /* the last deep sleep: how long the stick had run before it */
+    uint8_t slept_connected; /* ... whether a host link was up */
+    uint8_t slept_low_battery;
+} boot_trace_t;
+static RTC_NOINIT_ATTR boot_trace_t s_boot_trace;
+static esp_reset_reason_t s_reset_reason;
+static uint32_t s_wake_causes;
+
 static esp_timer_handle_t s_inactivity_timer;
 static esp_timer_handle_t s_handshake_timer;
 static esp_timer_handle_t s_deep_sleep_timer;
@@ -924,6 +940,21 @@ static int find_button_index(const char *name)
         }
     }
     return -1;
+}
+
+static void handle_rpc_device_get_boot(bool has_id, double id_num)
+{
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "reset_reason", s_reset_reason);
+    cJSON_AddNumberToObject(res, "wakeup_causes", s_wake_causes);
+    cJSON_AddNumberToObject(res, "uptime_ms", (double)(esp_timer_get_time() / 1000));
+    cJSON_AddNumberToObject(res, "boots", s_boot_trace.boots);
+    cJSON_AddNumberToObject(res, "last_reset", s_boot_trace.last_reset);
+    cJSON *sleep = cJSON_AddObjectToObject(res, "last_sleep");
+    cJSON_AddBoolToObject(sleep, "connected", s_boot_trace.slept_connected);
+    cJSON_AddBoolToObject(sleep, "low_battery", s_boot_trace.slept_low_battery);
+    cJSON_AddNumberToObject(sleep, "uptime_s", s_boot_trace.slept_uptime_s);
+    send_rpc_result(has_id, id_num, res);
 }
 
 static void handle_rpc_device_get_info(bool has_id, double id_num)
@@ -1688,6 +1719,8 @@ static void handle_control_rpc(const char *json)
 
     if (strcmp(method, "device.get_info") == 0) {
         handle_rpc_device_get_info(has_id, id_num);
+    } else if (strcmp(method, "device.get_boot") == 0) {
+        handle_rpc_device_get_boot(has_id, id_num);
     } else if (strcmp(method, "link.set_nop_window") == 0) {
         uint64_t interval = 0, lease = 0;
         const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, "interval_ms");
@@ -1912,7 +1945,8 @@ static void enter_deep_sleep(bool low_battery)
         return;
     }
 
-    ESP_LOGI(TAG, "entering deep sleep low_battery=%d", low_battery);
+    const bool connected = voice_ble_is_connected();
+    ESP_LOGI(TAG, "entering deep sleep low_battery=%d connected=%d", low_battery, connected);
     release_recording_pm_locks();
     ESP_ERROR_CHECK_WITHOUT_ABORT(ui_status_set_brightness(0));
     ui_status_prepare_deep_sleep();
@@ -1929,6 +1963,9 @@ static void enter_deep_sleep(bool low_battery)
          * after the commit above, which can add a message. */
         arm_sync_wake();
     }
+    s_boot_trace.slept_connected = connected;
+    s_boot_trace.slept_low_battery = low_battery;
+    s_boot_trace.slept_uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
     ESP_LOGI(TAG, "deep sleep go");
     esp_deep_sleep_start();
 }
@@ -2420,8 +2457,20 @@ static void update_battery_status(void)
 void app_main(void)
 {
     const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    ESP_LOGI(TAG, "boot reset_reason=%d wakeup_causes=0x%" PRIx32,
-             esp_reset_reason(), wake_causes);
+    s_reset_reason = esp_reset_reason();
+    s_wake_causes = wake_causes;
+    if (s_boot_trace.magic != BOOT_TRACE_MAGIC) {
+        memset(&s_boot_trace, 0, sizeof(s_boot_trace));
+        s_boot_trace.magic = BOOT_TRACE_MAGIC;
+    }
+    s_boot_trace.boots++;
+    if (s_reset_reason != ESP_RST_DEEPSLEEP) {
+        s_boot_trace.last_reset = s_reset_reason;
+    }
+    ESP_LOGI(TAG, "boot reset_reason=%d wakeup_causes=0x%" PRIx32 " boots=%" PRIu32 " last_reset=%" PRId32
+             " last sleep: connected=%u low_battery=%u after %" PRIu32 " s",
+             s_reset_reason, wake_causes, s_boot_trace.boots, s_boot_trace.last_reset,
+             s_boot_trace.slept_connected, s_boot_trace.slept_low_battery, s_boot_trace.slept_uptime_s);
     /* A button wins over the timer when both fired. */
     s_sync_wake = (wake_causes & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0 &&
                   (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) == 0;
