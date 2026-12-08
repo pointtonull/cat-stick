@@ -231,7 +231,7 @@ static esp_pm_lock_handle_t s_button_no_light_sleep;
 static bool s_button_pm_locked[MAX_BUTTONS];
 #endif
 /* How the previous run ended, kept in RTC memory through deep sleep and soft resets (a power loss clears it), so a
- * host can tell after a dropped link whether the stick reset or slept: `device.get_boot` (VoiceStick ADR-017). */
+ * host can tell after a dropped link whether the stick reset or slept: `device.get_boot` (VoiceStick ADR-020). */
 #define BOOT_TRACE_MAGIC 0x43415431u /* "CAT1" */
 typedef struct {
     uint32_t magic;
@@ -959,7 +959,7 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
     send_rpc_result(has_id, id_num, res);
 }
 
-/* Test knobs, RAM only until reboot (VoiceStick ADR-017): `latency` (0-30) is the slave latency of the normal link
+/* Test knobs, RAM only until reboot (VoiceStick ADR-020): `latency` (0-30) is the slave latency of the normal link
  * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off. No params reads them. */
 static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
 {

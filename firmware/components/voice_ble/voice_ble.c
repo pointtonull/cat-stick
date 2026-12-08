@@ -57,7 +57,7 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static atomic_uint_least16_t s_link_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_own_addr_type;
 /* Per-link counters, logged at each disconnect, so a dropped link shows when its traffic last moved each way
- * (VoiceStick ADR-017). The rx side is touched by the NimBLE host task only. */
+ * (VoiceStick ADR-020). The rx side is touched by the NimBLE host task only. */
 static uint32_t s_link_up_ms;
 static uint32_t s_link_rx_writes;
 static uint32_t s_link_last_rx_ms;
