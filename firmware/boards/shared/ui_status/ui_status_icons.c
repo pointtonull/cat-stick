@@ -2,10 +2,11 @@
 
 #include <string.h>
 
-// A full-width frame from under the status bar (screen y 26) to y 172, just above the status label.
+// A full-width frame from under the status bar (screen y 26) to the bottom padding (y 222); its lower part
+// fades out, and the status and hint labels are drawn over it.
 // host/cat_closeups.py writes the assets at this size; its tests check these two numbers.
 #define CAT_ICON_W 135
-#define CAT_ICON_H 146
+#define CAT_ICON_H 196
 #define CAT_ICON_STRIDE (CAT_ICON_W * 4)
 #define CAT_ICON_DATA_SIZE (CAT_ICON_H * CAT_ICON_STRIDE)
 #define CAT_ICON_TOP_Y 18 // below the screen's 8 px padding

@@ -172,7 +172,7 @@ static void render_scene_locked(ui_status_icon_scene_t scene, const char *status
     if (s_compact && scene != UI_STATUS_ICON_ERROR) {
         lv_obj_align_to(s_hint_label, s_status_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 2);
     } else {
-        lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, s_compact ? 0 : -10);
+        lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 
     const bool resting = scene == UI_STATUS_ICON_RESTING;
@@ -236,7 +236,8 @@ static void create_status_ui(int width)
     lv_obj_set_style_text_color(s_status_label, lv_color_hex(0x3f3440), 0);
     lv_obj_set_width(s_status_label, width - 16);
     lv_obj_set_style_text_align(s_status_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_status_label, LV_ALIGN_TOP_MID, 0, s_compact ? 77 : 168);
+    // Over the cat's faded lower part, 46 px above the hint's bottom as in stock, so a two-line hint fits.
+    lv_obj_align(s_status_label, LV_ALIGN_TOP_MID, 0, s_compact ? 77 : 178);
 
     s_hint_label = lv_label_create(s_screen);
     lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_WRAP);
@@ -247,7 +248,7 @@ static void create_status_ui(int width)
     lv_obj_set_style_text_align(s_hint_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_hint_label, lv_color_hex(0x7f7180), 0);
     lv_label_set_text(s_hint_label, "Starting up");
-    lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     s_ready = true;
     render_current_locked();

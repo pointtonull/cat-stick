@@ -6,8 +6,9 @@
 
 The stock icons show the whole cat at 112x112, small on the StickS3's 1.14" screen. This keeps only
 the cat (the sticker's signs, sound waves and bubbles are cut away), enlarges its face about 2.6x into
-a 135x146 frame that spans the screen's width from under the status bar to just above the status
-label, fades the frame's top and bottom edges into the background, and pastes the sign the crop cuts
+a 135x196 frame that spans the screen's width from under the status bar to the screen's bottom
+padding, fades the frame's top edge and its lower part into the background (the status text is drawn
+over that fade), and pastes the sign the crop cuts
 off (Bluetooth, thought bubble, zzz, "!") back at 1.25x in the top right corner. Recording keeps its
 headphones inside the crop; Ready needs no sign. The frame size must match CAT_ICON_W and CAT_ICON_H
 in ui_status_icons.c.
@@ -25,14 +26,15 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 SIZE = 112  # the stock icons' side
-W, H = 135, 146  # the frame: the screen's width, from y 26 (under the status bar) to y 172
+W, H = 135, 196  # the frame: the screen's width, from y 26 (under the status bar) to y 222
+FACE_Y = 73  # the frame's row on the face's centre
 REPO = Path(__file__).resolve().parent.parent
 ASSETS = "firmware/boards/shared/ui_status/assets"
 STOCK = "8a76198e562f14295e9d8cddb8f62c6e667c74cd"  # upstream firmware-m5stack_stick_s3-v0.6.4, the base of this fork
 STATES = ("pairing", "ready", "listening", "thinking", "resting", "error")
 
-# The face in the stock icon, in its pixels: left, top, side. The frame is centred on it and its
-# width is `side` stock pixels.
+# The face in the stock icon, in its pixels: left, top, side. The frame's width is `side` stock
+# pixels, centred on the face, and the face's centre falls on its row FACE_Y.
 CROPS = {
     "pairing": (37, 33, 52),
     "ready": (21, 25, 52),
@@ -46,7 +48,7 @@ CROPS = {
 # sound waves, the thought bubble's trail, Ready's ring. "green" clears greenish pixels inside the box.
 ERASE = {
     "pairing": [("rect", (0, 0, 111, 28)), ("rect", (0, 0, 36, 55)), ("rect", (0, 0, 46, 32))],
-    "ready": [("ellipse", (70, 64, 102, 99)), ("green", (66, 60, 111, 111))],
+    "ready": [("green", (66, 60, 111, 111))],
     "listening": [("rect", (0, 38, 20, 70)), ("rect", (94, 38, 111, 70))],
     "thinking": [
         ("rect", (0, 0, 43, 33)),
@@ -65,7 +67,7 @@ CUES = {
 }
 BADGE_SCALE = 1.25
 BADGE_MARGIN = 2
-FADE_TOP, FADE_BOTTOM = 6, 22  # rows over which the frame fades into the background
+FADE_TOP, FADE_BOTTOM = 6, 56  # rows over which the frame fades into the background
 
 
 def stock_icon(state: str) -> Image.Image:
@@ -129,11 +131,12 @@ def fade(icon: Image.Image) -> Image.Image:
 def closeup(stock: Image.Image, state: str) -> Image.Image:
     left, top, side = CROPS[state]
     cx, cy = left + side / 2, top + side / 2
-    sw, sh = side, side * H / W
+    scale = side / W  # stock pixels per frame pixel
     # Pad the cat so a frame reaching past the stock icon's edge stays transparent there.
     canvas = Image.new("RGBA", (SIZE * 3, SIZE * 3), (0, 0, 0, 0))
     canvas.alpha_composite(cat_only(stock, state), (SIZE, SIZE))
-    box = (cx - sw / 2 + SIZE, cy - sh / 2 + SIZE, cx + sw / 2 + SIZE, cy + sh / 2 + SIZE)
+    x0, y0 = cx - side / 2 + SIZE, cy - FACE_Y * scale + SIZE
+    box = (x0, y0, x0 + side, y0 + H * scale)
     icon = fade(canvas.resize((W, H), Image.Resampling.LANCZOS, box=box))
     if state in CUES:
         cue_box, shape = CUES[state]

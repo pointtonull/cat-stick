@@ -34,9 +34,9 @@ class Closeups(unittest.TestCase):
         for state, icon in self.icons.items():
             self.assertEqual(max(icon.getpixel((x, cc.H - 1))[3] for x in range(cc.W)), 0, state)
 
-    def test_the_centre_is_the_cat_not_background(self):
+    def test_the_face_centre_is_the_cat_not_background(self):
         for state, icon in self.icons.items():
-            self.assertEqual(icon.getpixel((cc.W // 2, cc.H // 2))[3], 255, state)
+            self.assertEqual(icon.getpixel((cc.W // 2, cc.FACE_Y))[3], 255, state)
 
     def test_badges_sit_inside_the_frame(self):
         for state, ((x0, y0, x1, y1), _shape) in cc.CUES.items():
