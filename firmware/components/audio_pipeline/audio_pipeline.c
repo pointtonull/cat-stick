@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_check.h"
@@ -22,6 +23,11 @@ static const char *TAG = "audio_pipeline";
 #define AUDIO_CHANNELS 1
 #define AUDIO_FRAME_MS 60
 #define AUDIO_FRAME_SAMPLES ((AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS) / 1000)
+/* The codec opens for each recording, and the first ~50 ms it hands back are its power-up: a step up to
+ * full scale that its high-pass filter then settles (stock 0.6.4 too). Those frames are read and dropped,
+ * never encoded (VoiceStick ADR-016). */
+#define AUDIO_WARMUP_FRAMES 1
+#define WARMUP_LOG_BLOCK_MS 5
 #define OPUS_BITRATE 20000
 #define OPUS_MAX_PACKET_SIZE 220
 #define OPUS_COMPLEXITY CONFIG_VOICE_STICK_OPUS_COMPLEXITY
@@ -162,6 +168,35 @@ static void enqueue_packet(const audio_packet_t *pkt, uint32_t *dropped)
     }
 }
 
+/* Reads and drops the codec's power-up frames, logging each one's shape (peak/mean per 5 ms block). */
+static void discard_warmup(int16_t *mono)
+{
+    const size_t block = (AUDIO_SAMPLE_RATE * WARMUP_LOG_BLOCK_MS) / 1000;
+    for (int frame = 0; frame < AUDIO_WARMUP_FRAMES && atomic_load(&s_running); ++frame) {
+        esp_err_t err = audio_input_read(mono, AUDIO_FRAME_SAMPLES);
+        if (err != ESP_OK) {
+            s_stats.read_errors++;
+            ESP_LOGW(TAG, "warm-up read failed: %s", esp_err_to_name(err));
+            continue;
+        }
+        char shape[AUDIO_FRAME_MS / WARMUP_LOG_BLOCK_MS * 14 + 1];
+        size_t used = 0;
+        for (size_t start = 0; start + block <= AUDIO_FRAME_SAMPLES; start += block) {
+            int32_t sum = 0;
+            uint32_t peak = 0;
+            for (size_t i = start; i < start + block; ++i) {
+                const uint32_t level = mono[i] < 0 ? (uint32_t)(-(int32_t)mono[i]) : (uint32_t)mono[i];
+                peak = level > peak ? level : peak;
+                sum += mono[i];
+            }
+            used += snprintf(shape + used, sizeof(shape) - used, " %" PRIu32 "/%+" PRId32,
+                             peak, sum / (int32_t)block);
+        }
+        ESP_LOGI(TAG, "warm-up frame %d dropped (peak/mean per %d ms):%s",
+                 frame, WARMUP_LOG_BLOCK_MS, shape);
+    }
+}
+
 static void audio_task(void *arg)
 {
     (void)arg;
@@ -170,6 +205,7 @@ static void audio_task(void *arg)
     uint32_t enqueued = 0;
     uint32_t dropped = 0;
 
+    discard_warmup(mono);
     while (atomic_load(&s_running)) {
         esp_err_t err = audio_input_read(mono, AUDIO_FRAME_SAMPLES);
         if (err != ESP_OK) {
