@@ -1,4 +1,4 @@
-# CAT: Conversational Assistant Thingy
+# CAT: Catch All Thoughts
 
 CAT is a fork of [Voice Stick](https://github.com/78/voicestick) for the M5Stack StickS3. It records on its own,
 with no host connected, and keeps each message until a computer pulls it over BLE. Voice Stick itself streams
