@@ -23,10 +23,10 @@ static const char *TAG = "audio_pipeline";
 #define AUDIO_CHANNELS 1
 #define AUDIO_FRAME_MS 60
 #define AUDIO_FRAME_SAMPLES ((AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS) / 1000)
-/* The codec opens for each recording, and the first ~50 ms it hands back are its power-up: a step up to
- * full scale that its high-pass filter then settles (stock 0.6.4 too). Those frames are read and dropped,
- * never encoded (VoiceStick ADR-016). */
-#define AUDIO_WARMUP_FRAMES 1
+/* The codec opens for each recording, and the first frames it hands back are its power-up: a step up to
+ * full scale at 10-45 ms that its high-pass filter is still settling at 60 ms (stock 0.6.4 too). Those
+ * frames are read and dropped, never encoded (VoiceStick ADR-016). */
+#define AUDIO_WARMUP_FRAMES 2
 #define WARMUP_LOG_BLOCK_MS 5
 #define OPUS_BITRATE 20000
 #define OPUS_MAX_PACKET_SIZE 220
