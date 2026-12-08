@@ -97,3 +97,6 @@ void voice_ble_check_fast_interval(void);
  * the next normal-interval request, which every new link makes 3 s after it connects. */
 unsigned voice_ble_slave_latency(void);
 void voice_ble_set_slave_latency(unsigned latency);
+/* The controller's modem sleep between radio events: on at boot; a change is kept in RAM until reboot (ADR-020). */
+bool voice_ble_modem_sleep(void);
+esp_err_t voice_ble_set_modem_sleep(bool enable);

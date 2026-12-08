@@ -516,17 +516,22 @@ How this run started and how the previous one ended, so a host can tell after a 
 
 #### 10. `debug.set` *(fork, test knobs)*
 
-Changes power and link settings to compare link stability without a rebuild. Both are kept in RAM only: a reboot or deep sleep restores the build's values. Each param is optional; without params the method only reads them.
+Changes power and link settings to compare link stability without a rebuild. All are kept in RAM only: a reboot or deep sleep restores the build's values. Each param is optional; without params the method only reads them.
 
 ```json
-{"id": 41, "method": "debug.set", "params": {"latency": 0, "light_sleep": false}}
-{"id": 41, "result": {"latency": 0, "latency_default": 0, "light_sleep": false}}
+{"id": 41, "method": "debug.set", "params": {"latency": 0, "light_sleep": false, "modem_sleep": false}}
+{"id": 41, "result": {"latency": 0, "latency_default": 0, "light_sleep": false, "modem_sleep": false}}
 ```
 
 - `latency` (integer 0-30) is the `slave_latency` the board asks for on its normal link (see BLE Link Parameters; the build's value is `CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY`: 0 on the StickS3, 30 upstream). It applies from the next normal-interval request, which every new link makes 3 s after it connects; a link already past that keeps its parameters.
 - `light_sleep` (boolean) turns automatic light sleep on or off at once (`esp_pm_configure`); the build turns it on at boot.
+- `modem_sleep` (boolean) turns the BLE controller's sleep between radio events on or off at once (`esp_bt_sleep_enable` / `esp_bt_sleep_disable`); the controller turns it on when it starts.
 - A wrong type or range returns `invalid_params`; a failed power change returns `internal`.
-- At each disconnect the board logs a `link summary` line on its serial console: how long the link was up, how many control writes reached the host stack and how long before the end the last one did, how many notifications it handed to the stack and when the last one went, and the free mbufs.
+- At each disconnect the board logs a `link summary` line on its serial console: how long the link was up, how many control writes reached the host stack and how long before the end the last one did, how many notifications it handed to the stack and when the last one went, and the free mbufs. Five lines follow it:
+  - `link hci`: counts for this link at the HCI boundary between the controller and the host. These are the ACL packets the controller handed over (`acl in at vhci`), how many of them reached the host's queue (`to host`; the rest were dropped in between), the ACL packets the host sent and how many of those sends failed, the packets the controller reported done (Number Of Completed Packets), all HCI events, Hardware Error and Data Buffer Overflow events, and whether modem sleep was on. Each `last … ms ago` is counted back from the disconnect.
+  - `link acl in` and `link acl out`: the last 32 ACL packets each way, as `ms after link-up:ATT opcode` (`+` a continuation fragment, `cN` a non-ATT channel, `!rc` a failed send).
+  - `link writes`: the last 32 control writes that reached the GATT layer, in ms after link-up.
+  - `link pools`: every NimBLE memory pool as `name blocks/free/min free`, the minimum since boot.
 
 ---
 

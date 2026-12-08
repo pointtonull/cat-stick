@@ -960,16 +960,26 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
 }
 
 /* Test knobs, RAM only until reboot (VoiceStick ADR-020): `latency` (0-30) is the slave latency of the normal link
- * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off. No params reads them. */
+ * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off, `modem_sleep` the
+ * controller's sleep between radio events. No params reads them. */
 static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
 {
     const cJSON *latency_item = params ? cJSON_GetObjectItemCaseSensitive(params, "latency") : NULL;
     const cJSON *sleep_item = params ? cJSON_GetObjectItemCaseSensitive(params, "light_sleep") : NULL;
+    const cJSON *modem_item = params ? cJSON_GetObjectItemCaseSensitive(params, "modem_sleep") : NULL;
     uint64_t latency = 0;
     if ((latency_item && (!json_exact_uint(latency_item, &latency) || latency > 30)) ||
-        (sleep_item && !cJSON_IsBool(sleep_item))) {
-        send_rpc_error(has_id, id_num, "invalid_params", "latency is an integer 0-30, light_sleep a boolean");
+        (sleep_item && !cJSON_IsBool(sleep_item)) || (modem_item && !cJSON_IsBool(modem_item))) {
+        send_rpc_error(has_id, id_num, "invalid_params",
+                       "latency is an integer 0-30, light_sleep and modem_sleep are booleans");
         return;
+    }
+    if (modem_item) {
+        const esp_err_t err = voice_ble_set_modem_sleep(cJSON_IsTrue(modem_item));
+        if (err != ESP_OK) {
+            send_rpc_error(has_id, id_num, "internal", esp_err_to_name(err));
+            return;
+        }
     }
     if (sleep_item) {
         const esp_pm_config_t pm_config = {
@@ -987,13 +997,15 @@ static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params
     if (latency_item) {
         voice_ble_set_slave_latency((unsigned)latency);
     }
-    if (sleep_item || latency_item) {
-        ESP_LOGI(TAG, "debug.set latency=%u light_sleep=%d", voice_ble_slave_latency(), s_light_sleep);
+    if (sleep_item || latency_item || modem_item) {
+        ESP_LOGI(TAG, "debug.set latency=%u light_sleep=%d modem_sleep=%d", voice_ble_slave_latency(), s_light_sleep,
+                 voice_ble_modem_sleep());
     }
     cJSON *res = cJSON_CreateObject();
     cJSON_AddNumberToObject(res, "latency", voice_ble_slave_latency());
     cJSON_AddNumberToObject(res, "latency_default", CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY);
     cJSON_AddBoolToObject(res, "light_sleep", s_light_sleep);
+    cJSON_AddBoolToObject(res, "modem_sleep", voice_ble_modem_sleep());
     send_rpc_result(has_id, id_num, res);
 }
 

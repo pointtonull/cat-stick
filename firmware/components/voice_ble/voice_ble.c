@@ -31,7 +31,9 @@
 #include "nimble/hci_common.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "esp_bt.h"
 #include "os/os_mbuf.h"
+#include "os/os_mempool.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
@@ -88,6 +90,233 @@ static void record_tx_activity(void)
     atomic_store(&s_last_tx_ms, now_ms());
     atomic_fetch_add(&s_link_tx_notifies, 1);
 }
+
+/* HCI tap (VoiceStick ADR-020): what crosses the VHCI boundary between the controller and the NimBLE host, so a stalled
+ * link shows whether the Mac's last write came up from the controller, whether the host got it, and whether the
+ * controller still completed the stick's packets. The VHCI callback runs on the controller's task and the ACL send on
+ * whichever task sends, so the counters are atomics and a ring slot is taken with one fetch_add; an entry torn by a
+ * concurrent writer is possible and harmless here. Times are boot ms, printed against link-up at each disconnect. */
+#define TAP_RING_LEN 32
+#define TAP_TAG_NONE 0xFFFFu  /* GATT write ring: time only */
+#define TAP_TAG_CONT 0xFFFEu  /* continuation fragment */
+#define TAP_TAG_SHORT 0xFFFDu /* first fragment too short to hold an L2CAP header and an opcode */
+#define TAP_TAG_CID 0x8000u   /* | CID, for a non-ATT channel (5 signalling, 6 SMP) */
+#define L2CAP_CID_ATT 0x0004
+#define TAP_H4_ACL 0x02 /* the H4 packet type VHCI puts before each packet */
+#define TAP_H4_EVT 0x04
+
+typedef struct {
+    uint32_t ms;
+    uint16_t tag; /* ATT opcode, or one of TAP_TAG_* */
+    int16_t rc;   /* the ACL send's return code; 0 elsewhere */
+} tap_entry_t;
+
+typedef struct {
+    atomic_uint_least32_t next;
+    tap_entry_t e[TAP_RING_LEN];
+} tap_ring_t;
+
+typedef struct {
+    uint32_t vhci_acl;       /* ACL packets the controller handed to the host over VHCI */
+    uint32_t host_acl;       /* of those, the ones that reached the host's queue (the rest were dropped in between) */
+    uint32_t acl_out;        /* ACL packets the host handed to the controller */
+    uint32_t acl_out_failed; /* of those, the sends that returned an error (a VHCI timeout drops the packet) */
+    uint32_t completed;      /* packets the controller reported done in Number Of Completed Packets events */
+    uint32_t events;         /* HCI events */
+    uint32_t hw_errors;      /* Hardware Error events */
+    uint32_t overflows;      /* Data Buffer Overflow events */
+} tap_counts_t;
+
+static struct {
+    atomic_uint_least32_t vhci_acl, host_acl, acl_out, acl_out_failed, completed, events, hw_errors, overflows;
+    atomic_uint_least32_t last_vhci_acl_ms, last_acl_out_ms, last_completed_ms;
+} s_tap;
+static tap_counts_t s_tap_base; /* the counts when the current link came up */
+static tap_ring_t s_tap_acl_in;
+static tap_ring_t s_tap_acl_out;
+static tap_ring_t s_tap_writes; /* control writes that reached the GATT layer; host task only */
+static esp_vhci_host_callback_t s_vhci_host_cb;
+static char s_tap_line[768]; /* host task only: the disconnect logs */
+
+static void tap_ring_put(tap_ring_t *ring, uint32_t ms, uint16_t tag, int rc)
+{
+    const uint32_t i = atomic_fetch_add(&ring->next, 1) % TAP_RING_LEN;
+    ring->e[i] = (tap_entry_t){.ms = ms, .tag = tag, .rc = (int16_t)rc};
+}
+
+/* What an ACL packet carries, from its HCI ACL header on: `hdr` holds `n` bytes of it. */
+static uint16_t tap_acl_tag(const uint8_t *hdr, size_t n)
+{
+    if (n < 4) {
+        return TAP_TAG_SHORT;
+    }
+    if (BLE_HCI_DATA_PB(hdr[0] | (hdr[1] << 8)) == BLE_HCI_PB_MIDDLE) {
+        return TAP_TAG_CONT;
+    }
+    if (n < 9) {
+        return TAP_TAG_SHORT;
+    }
+    const uint16_t cid = hdr[6] | (hdr[7] << 8);
+    return cid == L2CAP_CID_ATT ? hdr[8] : (uint16_t)(TAP_TAG_CID | (cid & 0x7FFF));
+}
+
+static void tap_vhci_send_available(void)
+{
+    if (s_vhci_host_cb.notify_host_send_available) {
+        s_vhci_host_cb.notify_host_send_available();
+    }
+}
+
+/* Every packet the controller hands to the host, before esp_nimble_hci's size check and buffer allocation, which can
+ * drop it without a log. Timestamped before forwarding, since the forward can block in its allocation retries. */
+static int tap_vhci_recv(uint8_t *data, uint16_t len)
+{
+    const uint32_t ms = now_ms();
+    if (data && len >= 1 && data[0] == TAP_H4_ACL) {
+        atomic_fetch_add(&s_tap.vhci_acl, 1);
+        atomic_store(&s_tap.last_vhci_acl_ms, ms);
+        tap_ring_put(&s_tap_acl_in, ms, tap_acl_tag(data + 1, len - 1), 0);
+    } else if (data && len >= 3 && data[0] == TAP_H4_EVT) {
+        atomic_fetch_add(&s_tap.events, 1);
+        if (data[1] == BLE_HCI_EVCODE_NUM_COMP_PKTS && len >= 4) {
+            uint32_t done = 0;
+            for (uint8_t h = 0; h < data[3] && 4u + 4u * h + 3u < len; ++h) {
+                done += data[4 + 4 * h + 2] | (data[4 + 4 * h + 3] << 8);
+            }
+            atomic_fetch_add(&s_tap.completed, done);
+            atomic_store(&s_tap.last_completed_ms, ms);
+        } else if (data[1] == BLE_HCI_EVCODE_HW_ERROR) {
+            atomic_fetch_add(&s_tap.hw_errors, 1);
+        } else if (data[1] == BLE_HCI_EVCODE_DATA_BUF_OVERFLOW) {
+            atomic_fetch_add(&s_tap.overflows, 1);
+        }
+    }
+    return s_vhci_host_cb.notify_host_recv ? s_vhci_host_cb.notify_host_recv(data, len) : 0;
+}
+
+/* The controller may keep the pointer it is given, so it gets a static table that forwards to the one NimBLE passed. */
+static const esp_vhci_host_callback_t s_vhci_tap_cb = {
+    .notify_host_send_available = tap_vhci_send_available,
+    .notify_host_recv = tap_vhci_recv,
+};
+
+esp_err_t __real_esp_vhci_host_register_callback(const esp_vhci_host_callback_t *callback);
+
+esp_err_t __wrap_esp_vhci_host_register_callback(const esp_vhci_host_callback_t *callback)
+{
+    if (callback == NULL) {
+        return __real_esp_vhci_host_register_callback(callback);
+    }
+    s_vhci_host_cb = *callback;
+    return __real_esp_vhci_host_register_callback(&s_vhci_tap_cb);
+}
+
+int __real_ble_transport_to_hs_acl_impl(struct os_mbuf *om);
+
+int __wrap_ble_transport_to_hs_acl_impl(struct os_mbuf *om)
+{
+    atomic_fetch_add(&s_tap.host_acl, 1);
+    return __real_ble_transport_to_hs_acl_impl(om);
+}
+
+int __real_ble_hci_trans_hs_acl_tx(struct os_mbuf *om);
+
+/* Every ACL packet the host sends; the real send frees `om` on every path, so it is read first. */
+int __wrap_ble_hci_trans_hs_acl_tx(struct os_mbuf *om)
+{
+    const uint32_t ms = now_ms();
+    uint8_t hdr[9];
+    const size_t n = om ? MIN((size_t)OS_MBUF_PKTLEN(om), sizeof hdr) : 0;
+    if (n > 0 && os_mbuf_copydata(om, 0, (int)n, hdr) != 0) {
+        return __real_ble_hci_trans_hs_acl_tx(om);
+    }
+    const uint16_t tag = tap_acl_tag(hdr, n);
+    const int rc = __real_ble_hci_trans_hs_acl_tx(om);
+    atomic_fetch_add(&s_tap.acl_out, 1);
+    atomic_store(&s_tap.last_acl_out_ms, ms);
+    if (rc != 0) {
+        atomic_fetch_add(&s_tap.acl_out_failed, 1);
+    }
+    tap_ring_put(&s_tap_acl_out, ms, tag, rc);
+    return rc;
+}
+
+static tap_counts_t tap_counts(void)
+{
+    return (tap_counts_t){
+        .vhci_acl = atomic_load(&s_tap.vhci_acl),
+        .host_acl = atomic_load(&s_tap.host_acl),
+        .acl_out = atomic_load(&s_tap.acl_out),
+        .acl_out_failed = atomic_load(&s_tap.acl_out_failed),
+        .completed = atomic_load(&s_tap.completed),
+        .events = atomic_load(&s_tap.events),
+        .hw_errors = atomic_load(&s_tap.hw_errors),
+        .overflows = atomic_load(&s_tap.overflows),
+    };
+}
+
+/* A ring as " ms:what" pairs, oldest first, ms counted from link-up; entries from before the link are left out. */
+static const char *tap_ring_format(const tap_ring_t *ring, uint32_t up_ms)
+{
+    size_t used = 0;
+    s_tap_line[0] = '\0';
+    const uint32_t next = atomic_load(&ring->next);
+    const uint32_t count = MIN(next, (uint32_t)TAP_RING_LEN);
+    for (uint32_t k = next - count; k != next && used < sizeof s_tap_line; ++k) {
+        const tap_entry_t e = ring->e[k % TAP_RING_LEN];
+        const int32_t at = (int32_t)(e.ms - up_ms);
+        if (at < 0) {
+            continue;
+        }
+        char what[16];
+        if (e.tag == TAP_TAG_NONE) {
+            what[0] = '\0';
+        } else if (e.tag == TAP_TAG_CONT) {
+            snprintf(what, sizeof what, ":+");
+        } else if (e.tag == TAP_TAG_SHORT) {
+            snprintf(what, sizeof what, ":?");
+        } else if (e.tag & TAP_TAG_CID) {
+            snprintf(what, sizeof what, ":c%u", (unsigned)(e.tag & 0x7FFF));
+        } else {
+            snprintf(what, sizeof what, ":%02x", (unsigned)e.tag);
+        }
+        const int w = e.rc != 0 ? snprintf(s_tap_line + used, sizeof s_tap_line - used, " %" PRId32 "%s!%d", at, what, e.rc)
+                                : snprintf(s_tap_line + used, sizeof s_tap_line - used, " %" PRId32 "%s", at, what);
+        if (w < 0) {
+            break;
+        }
+        used += (size_t)w;
+    }
+    return s_tap_line;
+}
+
+/* NimBLE's porting layer keeps every pool on this list but declares it in no header (os_mempool.c). Walked here rather
+ * than with os_mempool_info_get_next, which strncpy's the name without checking it for NULL. */
+extern STAILQ_HEAD(tap_mempool_list, os_mempool) g_os_mempool_list;
+
+static const char *tap_pools_format(void)
+{
+    size_t used = 0;
+    s_tap_line[0] = '\0';
+    const struct os_mempool *mp;
+    STAILQ_FOREACH(mp, &g_os_mempool_list, mp_list)
+    {
+        if (used >= sizeof s_tap_line) {
+            break;
+        }
+        const int w = snprintf(s_tap_line + used, sizeof s_tap_line - used, " %s %u/%u/%u", mp->name ? mp->name : "?",
+                               (unsigned)mp->mp_num_blocks, (unsigned)mp->mp_num_free, (unsigned)mp->mp_min_free);
+        if (w < 0) {
+            break;
+        }
+        used += (size_t)w;
+    }
+    return s_tap_line;
+}
+
+/* The controller's modem sleep between radio events (CONFIG_BT_CTRL_MODEM_SLEEP_MODE_1): esp_bt_controller_enable turns
+ * it on, `debug.set modem_sleep` switches it until reboot. */
+static atomic_bool s_modem_sleep = true;
 
 /* Control TX serialization and sequence tracking. */
 static SemaphoreHandle_t s_control_tx_lock;
@@ -706,6 +935,7 @@ static int control_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     const uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
     ++s_link_rx_writes;
     s_link_last_rx_ms = now_ms();
+    tap_ring_put(&s_tap_writes, s_link_last_rx_ms, TAP_TAG_NONE, 0);
     if (len == 0 || len > VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES + 8) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
@@ -968,6 +1198,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_link_last_rx_ms = s_link_up_ms;
         atomic_store(&s_link_tx_notifies, 0);
         atomic_store(&s_last_tx_ms, s_link_up_ms);
+        s_tap_base = tap_counts();
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(s_link_handle, &desc) != 0 ||
             (!s_pairing_open && !is_owner(&desc.peer_id_addr))) {
@@ -1011,6 +1242,20 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                  down_ms - s_link_up_ms, s_link_rx_writes, down_ms - s_link_last_rx_ms,
                  (uint32_t)atomic_load(&s_link_tx_notifies), down_ms - (uint32_t)atomic_load(&s_last_tx_ms),
                  os_msys_num_free());
+        const tap_counts_t now = tap_counts();
+        ESP_LOGI(TAG, "link hci: %" PRIu32 " acl in at vhci (last %" PRIu32 " ms ago), %" PRIu32 " to host, %" PRIu32
+                 " acl out (%" PRIu32 " failed, last %" PRIu32 " ms ago), %" PRIu32 " completed (last %" PRIu32
+                 " ms ago), %" PRIu32 " events, %" PRIu32 " hw errors, %" PRIu32 " overflows, modem sleep %d",
+                 now.vhci_acl - s_tap_base.vhci_acl, down_ms - (uint32_t)atomic_load(&s_tap.last_vhci_acl_ms),
+                 now.host_acl - s_tap_base.host_acl, now.acl_out - s_tap_base.acl_out,
+                 now.acl_out_failed - s_tap_base.acl_out_failed, down_ms - (uint32_t)atomic_load(&s_tap.last_acl_out_ms),
+                 now.completed - s_tap_base.completed, down_ms - (uint32_t)atomic_load(&s_tap.last_completed_ms),
+                 now.events - s_tap_base.events, now.hw_errors - s_tap_base.hw_errors,
+                 now.overflows - s_tap_base.overflows, (int)atomic_load(&s_modem_sleep));
+        ESP_LOGI(TAG, "link acl in (ms after up:att op):%s", tap_ring_format(&s_tap_acl_in, s_link_up_ms));
+        ESP_LOGI(TAG, "link acl out (ms after up:att op):%s", tap_ring_format(&s_tap_acl_out, s_link_up_ms));
+        ESP_LOGI(TAG, "link writes (ms after up):%s", tap_ring_format(&s_tap_writes, s_link_up_ms));
+        ESP_LOGI(TAG, "link pools (blocks/free/min free since boot):%s", tap_pools_format());
         if (s_ota.active) {
             (void)esp_ota_abort(s_ota.handle);
             ota_clear_state();
@@ -1811,4 +2056,23 @@ unsigned voice_ble_slave_latency(void)
 void voice_ble_set_slave_latency(unsigned latency)
 {
     atomic_store(&s_slave_latency, latency);
+}
+
+bool voice_ble_modem_sleep(void)
+{
+    return atomic_load(&s_modem_sleep);
+}
+
+esp_err_t voice_ble_set_modem_sleep(bool enable)
+{
+    const esp_err_t err = enable ? esp_bt_sleep_enable() : esp_bt_sleep_disable();
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!enable) {
+        /* Disabling does not wake a controller already asleep; this shortens the wait (esp_bt.h). */
+        esp_bt_controller_wakeup_request();
+    }
+    atomic_store(&s_modem_sleep, enable);
+    return ESP_OK;
 }
