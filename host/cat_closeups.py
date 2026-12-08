@@ -38,7 +38,7 @@ STATES = ("pairing", "ready", "listening", "thinking", "resting", "error")
 CROPS = {
     "pairing": (37, 33, 52),
     "ready": (21, 25, 52),
-    "listening": (20, 33, 44),  # the head's left 60 %: the left headphone, the left eye, the nose at the edge
+    "listening": (17, 33, 44),  # the head's left 60 %, the whole left headphone in view, the nose near the edge
     "thinking": (33, 36, 52),
     "resting": (11, 50, 52),
     "error": (18, 37, 52),
