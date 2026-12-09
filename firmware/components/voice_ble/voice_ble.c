@@ -319,8 +319,8 @@ static const char *tap_pools_format(void)
 static atomic_bool s_modem_sleep = true;
 
 /* Test knob (ADR-020): what the stick asks for 3 s after a link comes up. `debug.set normal_link` changes it until
- * reboot: 0 the build's 15-30 ms, 1 no request at all (the link keeps the Mac's first parameters), 2 a 30-45 ms
- * request, so the update still happens but with another interval. */
+ * reboot: 0 the build's Kconfig range (25-37 units, 31.25-46.25 ms, on the StickS3), 1 no request at all (the link
+ * keeps the Mac's first parameters), 2 a 30-45 ms request, so the update still happens but with another interval. */
 static atomic_uint s_normal_link = VOICE_BLE_NORMAL_LINK_DEFAULT;
 static bool s_normal_link_skip_logged;
 

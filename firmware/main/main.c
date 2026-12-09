@@ -962,7 +962,7 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
 /* Test knobs, RAM only until reboot (VoiceStick ADR-020): `latency` (0-30) is the slave latency of the normal link
  * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off, `modem_sleep` the
  * controller's sleep between radio events, `normal_link` (0-2) what the stick asks for 3 s after a link comes up:
- * 0 the build's 15-30 ms, 1 nothing, 2 30-45 ms. No params reads them. */
+ * 0 the build's Kconfig range, 1 nothing, 2 30-45 ms. No params reads them. */
 static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
 {
     const cJSON *latency_item = params ? cJSON_GetObjectItemCaseSensitive(params, "latency") : NULL;
