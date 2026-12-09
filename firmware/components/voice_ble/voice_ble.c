@@ -318,6 +318,12 @@ static const char *tap_pools_format(void)
  * it on, `debug.set modem_sleep` switches it until reboot. */
 static atomic_bool s_modem_sleep = true;
 
+/* Test knob (ADR-020): what the stick asks for 3 s after a link comes up. `debug.set normal_link` changes it until
+ * reboot: 0 the build's 15-30 ms, 1 no request at all (the link keeps the Mac's first parameters), 2 a 30-45 ms
+ * request, so the update still happens but with another interval. */
+static atomic_uint s_normal_link = VOICE_BLE_NORMAL_LINK_DEFAULT;
+static bool s_normal_link_skip_logged;
+
 /* Control TX serialization and sequence tracking. */
 static SemaphoreHandle_t s_control_tx_lock;
 static uint8_t s_tx_msg_id;
@@ -1272,6 +1278,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_itvl_target = CONN_ITVL_NONE;
         s_itvl_update_pending = false;
         s_itvl_update_in_flight = false;
+        s_normal_link_skip_logged = false;
         reset_rx_reasm();
         if (s_control_tx_lock) {
             xSemaphoreTake(s_control_tx_lock, portMAX_DELAY);
@@ -2045,7 +2052,30 @@ esp_err_t voice_ble_request_slow_interval(void)
         .slave_latency = (uint16_t)atomic_load(&s_slave_latency),
         .timeout_multiplier = 600,  /* 6 s */
     };
-    return request_conn_params(CONN_ITVL_SLOW, &params, "normal");
+    const unsigned mode = atomic_load(&s_normal_link);
+    if (mode == VOICE_BLE_NORMAL_LINK_SKIP) {
+        if (!s_normal_link_skip_logged) {
+            s_normal_link_skip_logged = true;
+            ESP_LOGI(TAG, "normal conn interval request skipped (normal_link=%u)", mode);
+        }
+        return ESP_OK;
+    }
+    if (mode == VOICE_BLE_NORMAL_LINK_WIDE) {
+        params.itvl_min = 24;  /* 30 ms */
+        params.itvl_max = 36;  /* 45 ms */
+        return request_conn_params(CONN_ITVL_SLOW, &params, "normal 30-45 ms (normal_link=2)");
+    }
+    return request_conn_params(CONN_ITVL_SLOW, &params, "normal (normal_link=0)");
+}
+
+unsigned voice_ble_normal_link(void)
+{
+    return atomic_load(&s_normal_link);
+}
+
+void voice_ble_set_normal_link(unsigned mode)
+{
+    atomic_store(&s_normal_link, mode);
 }
 
 unsigned voice_ble_slave_latency(void)
