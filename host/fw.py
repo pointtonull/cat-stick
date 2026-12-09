@@ -5,14 +5,24 @@
     host/fw.py idf ARGS...        any other idf.py command, e.g. `idf size`
     host/fw.py shell              an interactive shell in the container
     host/fw.py --dry-run build    print the docker command and stop
+    host/fw.py --tree DIR build   build another checkout of the fork (a `git clone --local` of a branch)
 
 The repository root is mounted at /app/voicestick. The ESP-IDF project's build/ and
 managed_components/ directories are bind-mounted from ~/.local/share/voicestick/fw/, outside
 the source tree, so a file-sync tool never copies them. Flashing is not done here: Docker on
 macOS cannot reach the USB port, so esptool runs on the host (host/stick.py).
+
+Every tree is mounted at the same /app/voicestick, so the objects ninja keeps in build/ look alike
+to it whichever tree compiled them: a build from a fresh clone, whose files are all newer, leaves
+objects newer than the main tree's sources, and the main tree's next build keeps them. So a tree
+gets a build/ of its own: the first tree to run this script owns `build/` (the name that
+`stick.py` flashes from), written in `build.tree`, and any other tree builds in `build-NAME-HASH/`.
+To build another branch run THIS script with `--tree DIR`, never the clone's own copy: an older
+copy mounts the shared `build/` and brings the stale objects back. managed_components/ stays shared.
 """
 
 import argparse
+import hashlib
 import os
 import shlex
 import subprocess
@@ -29,16 +39,36 @@ APP = "/app/voicestick"
 WRAP = 'git config --global --add safe.directory "*" && exec "$@"'
 
 
-def docker_command(inner, *, image=IMAGE, interactive=False, tty=False):
-    """The `docker run` argv that runs `inner` (a list) inside the IDF image."""
+def build_dir(tree, state=STATE, *, claim=False):
+    """The host directory that is `tree`'s firmware/build/.
+
+    `state/build` belongs to the tree named in `state/build.tree`; with no such file, or when that
+    tree's folder is gone, `tree` takes it over (written only with `claim`). Any other tree gets its
+    own `state/build-NAME-HASH`, so its objects never meet another tree's sources.
+    """
+    marker = state / "build.tree"
+    owner = Path(marker.read_text().strip()) if marker.is_file() else None
+    if owner is None or not owner.is_dir():
+        if claim:
+            state.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{tree}\n")
+        return state / "build"
+    if owner == tree:
+        return state / "build"
+    return state / f"build-{tree.name}-{hashlib.sha1(str(tree).encode()).hexdigest()[:8]}"
+
+
+def docker_command(inner, *, image=IMAGE, interactive=False, tty=False, tree=FORK, build=None):
+    """The `docker run` argv that runs `inner` (a list) inside the IDF image, on the source `tree`
+    with `build` (default: STATE/build) as its build/."""
     flags = ["--rm", "-e", f"IDF_TARGET={CHIP}", "-w", f"{APP}/firmware"]
     if interactive:
         flags.append("-i")
     if tty:
         flags.append("-t")
     mounts = [
-        (FORK, APP),
-        (STATE / "build", f"{APP}/firmware/build"),
+        (tree, APP),
+        (build or STATE / "build", f"{APP}/firmware/build"),
         (STATE / "managed_components", f"{APP}/firmware/managed_components"),
     ]
     for host, guest in mounts:
@@ -51,6 +81,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="print the docker command, do not run it")
     parser.add_argument("--board", default=BOARD, help=f"board for `build` (default {BOARD})")
     parser.add_argument("--image", default=IMAGE, help=f"Docker image (default {IMAGE})")
+    parser.add_argument("--tree", type=Path, default=FORK,
+                        help="repository root to build (default: the one this script is in)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("build", help="idf.py build")
     sub.add_parser("idf", help="run idf.py with every argument after `idf`")
@@ -70,14 +102,18 @@ def main(argv=None):
     else:
         inner = ["/bin/bash"]
     tty = sys.stdout.isatty() and sys.stdin.isatty()
-    cmd = docker_command(inner, image=args.image, interactive=args.cmd == "shell" or tty, tty=tty)
+    tree = args.tree.resolve()
+    build = build_dir(tree, STATE, claim=not args.dry_run)
+    cmd = docker_command(inner, image=args.image, interactive=args.cmd == "shell" or tty, tty=tty,
+                         tree=tree, build=build)
     if args.dry_run:
         print(shlex.join(cmd))
         return 0
-    for sub_dir in ("build", "managed_components"):
-        (STATE / sub_dir).mkdir(parents=True, exist_ok=True)
-    if not (FORK / "firmware").is_dir():
-        sys.exit(f"no ESP-IDF project at {FORK / 'firmware'}")
+    if not (tree / "firmware").is_dir():
+        sys.exit(f"no ESP-IDF project at {tree / 'firmware'}")
+    for host_dir in (build, STATE / "managed_components"):
+        host_dir.mkdir(parents=True, exist_ok=True)
+    print(f"fw: tree {tree}, build dir {build}", file=sys.stderr)
     return subprocess.call(cmd)
 
 
