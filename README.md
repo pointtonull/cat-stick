@@ -5,6 +5,9 @@ with no host connected, and keeps each message until a computer pulls it over BL
 audio to a desktop app while you hold the button. CAT is a personal project in early use. Only the StickS3 board
 is built and tested.
 
+<p align="center"><img src="docs/status-screens.gif" width="270" alt="The cat on each of the stick's six status screens, one after the other: ready, listening, thinking, pairing, resting and error"></p>
+<p align="center"><sub>The cat on each of the stick's six status screens: ready, listening, thinking, pairing, resting and error.</sub></p>
+
 What the fork adds to Voice Stick 0.6.4:
 
 - **Local trigger:** a press records even when no host is connected. Settings live in NVS.
