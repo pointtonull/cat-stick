@@ -2,15 +2,27 @@
 """App-only flashing of the StickS3 with esptool on the host (ADR-003).
 
 The stick must be in download mode first (hold the power button until the green LED blinks, then
-release; it shows up as 303A:1001). The port is the one serial device with that USB id (its
-/dev/cu.usbmodem name follows the USB socket); `--port` overrides it. Every step uses
+release; it shows up as 303A:1001, which the running fork app also shows, and esptool's own reset
+then puts the app into download mode with no button). The port is the one serial device with that
+USB id (its /dev/cu.usbmodem name follows the USB socket); `--port` overrides it. Every step uses
 `--after no-reset` and esptool 5 does not chain commands, so each step is its own esptool run.
-When the last one is done, power-cycle the stick: double-click the power button (off), single-click (on).
+
+The stick stays in download mode after every step: a plain hard reset lands in the ROM loader again
+(GPIO0 stays low over USB-Serial/JTAG) until a power-cycle. `flash` ends the way four device flashes
+did (2026-12-08): after the read-back matches, one more run `--after watchdog-reset read-mac`. The
+S3's RTC watchdog resets the chip, so the app boots with no button press. If the screen stays dark,
+or the boot log's first line says `boot:0x23 DOWNLOAD`, power-cycle it: double-click the power
+button (off), single-click (on). That fallback is also the way when the app has no USB console
+(stock UiFlow2, a crashed app).
 
     host/stick.py backup            save nvs, otadata and phy_init to ~/backups/sticks3/ (read-only)
     host/stick.py slot              say which app slot the bootloader will run (reads otadata)
-    host/stick.py flash [--bin F]   write the built app into the booting slot (default build/voice_stick.bin)
+    host/stick.py flash [--bin F] [--no-reset]
+                                    write the built app into the booting slot (default build/voice_stick.bin),
+                                    read it back, and on a match reset the stick (watchdog) so it boots the
+                                    app; --no-reset leaves it in download mode, a difference always does
     host/stick.py verify [--bin F]  read the slot back and compare it with the file
+    host/stick.py reset             leave download mode (watchdog reset), after `verify` or a `--no-reset` flash
     host/stick.py dump-store        save the message store partition to ~/backups/sticks3/ (read-only;
                                        read it with host/store_dump.py, ADR-005)
 
@@ -98,10 +110,18 @@ def app_length(image):
     return ((off + 1 + 15) & ~15) + (32 if image[23] == 1 else 0)
 
 
-def esptool(port, *args):
-    cmd = [*ESPTOOL, "--port", port, "--after", "no-reset", *args]
+def esptool(port, *args, after="no-reset"):
+    cmd = [*ESPTOOL, "--port", port, "--after", after, *args]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
+
+
+def reset(port):
+    """Leave download mode: esptool's watchdog reset, the one argv that booted the app on four flashes.
+    It is its own run (a `read-mac` carries it): `--after watchdog-reset` on `write-flash` is untried."""
+    esptool(port, "read-mac", after="watchdog-reset")
+    print("stick reset: the app should boot now. If the screen stays dark or the boot log says "
+          "`boot:0x23 DOWNLOAD`, power-cycle it (double-click the power button, then single-click).")
 
 
 def read_region(port, offset, size, out):
@@ -136,8 +156,12 @@ def main(argv=None):
     sub.add_parser("backup")
     sub.add_parser("slot")
     sub.add_parser("dump-store")
-    for name in ("flash", "verify"):
-        sub.add_parser(name).add_argument("--bin", type=Path, default=DEFAULT_BIN)
+    sub.add_parser("reset")
+    flash = sub.add_parser("flash")
+    flash.add_argument("--no-reset", action="store_true",
+                       help="leave the stick in download mode after a matching read-back")
+    for parser_with_bin in (flash, sub.add_parser("verify")):
+        parser_with_bin.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     args = parser.parse_args(argv)
 
     args.port = args.port or find_port()
@@ -157,6 +181,9 @@ def main(argv=None):
         print(f"storage: {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}, saved as {out}")
         print(f"list its messages: host/store_dump.py list {out}")
         return 0
+    if args.cmd == "reset":
+        reset(args.port)
+        return 0
     slot = current_slot(args.port)
     if args.cmd == "slot":
         return 0
@@ -169,13 +196,18 @@ def main(argv=None):
     offset = SLOTS[slot]
     if args.cmd == "flash":
         esptool(args.port, "write-flash", hex(offset), str(args.bin))
-        print("now power-cycle the stick, then run `verify` after putting it back in download mode, or run `vs probe`")
-        return 0
     with tempfile.TemporaryDirectory() as tmp:
         back = read_region(args.port, offset, len(image), Path(tmp) / "slot.bin")
     ok = back == image
     print(f"ota_{slot} sha256 {hashlib.sha256(back).hexdigest()}\nfile      sha256 {hashlib.sha256(image).hexdigest()}")
     print("MATCH" if ok else "DIFFERENT")
+    if args.cmd == "flash":
+        if not ok:
+            print("the slot differs from the file: the stick stays in download mode, flash again")
+        elif args.no_reset:
+            print("the stick stays in download mode (--no-reset): `reset` boots the new app")
+        else:
+            reset(args.port)
     return 0 if ok else 1
 
 

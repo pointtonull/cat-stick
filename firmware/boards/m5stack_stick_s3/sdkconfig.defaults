@@ -17,3 +17,9 @@ CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 # unmeasured cost in battery. It does not stop the macOS link stall (a write unanswered until the host's 30 s
 # ATT timeout ends the link): that happens at 0 too (VoiceStick ADR-020). `debug.set` can try other values.
 CONFIG_VOICE_STICK_BLE_SLAVE_LATENCY=0
+# Normal link request, 1.25 ms units: 25-37 = 31.25-46.25 ms. The stock 12-24 (15-30 ms) made macOS pick 30 ms, and 9 of 40
+# such links went slow or stalled (3 dropped), against 0 of 40 with 24-36 (macOS picked 45 ms) and 0 of 40 with no request
+# (VoiceStick ADR-020). macOS took the top of the range both times, so the top is a prime (37): a period that is not a
+# multiple of the 10 ms slots another radio user may hold. The minimum stays above 24, so 30 ms is not on offer.
+CONFIG_VOICE_STICK_BLE_ITVL_MIN_UNITS=25
+CONFIG_VOICE_STICK_BLE_ITVL_MAX_UNITS=37
