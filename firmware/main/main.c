@@ -611,6 +611,7 @@ static bool start_audio_capture(void)
         return false;
     }
     end_store_read(true, "recording"); /* a recording never waits for a sync */
+    sound_loop_stop(0); /* nor does it hear the purr's grace period after a message sent in full */
     esp_err_t err = acquire_recording_pm_locks();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "acquire recording pm lock failed: %s", esp_err_to_name(err));
@@ -715,6 +716,7 @@ static void start_local_capture(void)
         return;
     }
     end_store_read(true, "recording"); /* a recording never waits for a sync */
+    sound_loop_stop(0); /* nor does it hear the purr's grace period after a message sent in full */
     const uint16_t id = alloc_stream_id();
     /* No room for a message, no recording: a stored message is never overwritten. */
     memset(&s_local_store, 0, sizeof(s_local_store));
@@ -1208,7 +1210,7 @@ static void handle_rpc_settings_set(bool has_id, double id_num, const cJSON *par
     (void)sound_set_volume(s_settings.volume);
     ESP_LOGI(TAG, "settings.set local_trigger=%s volume=%d%s",
              settings_trigger_name(s_settings.local_trigger), s_settings.volume, changed ? "" : " (unchanged)");
-    if (changed) {
+    if (changed && !local_capture_busy()) { /* the microphone would record it */
         (void)sound_play(SOUND_SETTING); /* at the new volume, so it also shows the level */
     }
     send_rpc_result(has_id, id_num, settings_json());
@@ -2280,7 +2282,9 @@ static void app_event_task(void *arg)
             note_activity();
             if (voice_ble_is_connected()) {
                 ui_status_flash_connected();
-                (void)sound_play(SOUND_LINK);
+                if (!local_capture_busy()) { /* the microphone would record it */
+                    (void)sound_play(SOUND_LINK);
+                }
             }
             break;
         case APP_EVENT_BLE_DISCONNECTED:
@@ -2295,7 +2299,7 @@ static void app_event_task(void *arg)
             const bool was_reading = s_store_read.active;
             reset_runtime_state(false, NULL);
             sound_loop_stop(0); /* also the purr's grace period after the last message */
-            if (!was_reading) {
+            if (!was_reading && !local_capture_busy()) { /* the microphone would record it */
                 (void)sound_play(SOUND_LINK);
             }
             /* Advertising, or the recording screen of a local capture. */
