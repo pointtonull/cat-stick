@@ -495,12 +495,33 @@ static void emit_stream_closed(uint16_t stream_id, const char *reason)
     (void)voice_ble_send_event("stream.closed", now_timestamp_ms(), data);
 }
 
+/* How long the purr outlasts a message that was sent in full, so it carries on across the next one (ADR-023). */
+#define STORE_READ_PURR_GRACE_MS 1500
+
+/* The sound for the end of a store.read: the chirp for a message sent in full, and the purr stops. A read
+ * that gives way to another one ("replaced") leaves the purr going; a cut one stops it, and a transfer the
+ * link or the flash cut says so. */
+static void store_read_sound(const char *reason)
+{
+    if (reason == NULL) {
+        (void)sound_play(SOUND_SYNC_COMPLETE);
+        sound_loop_stop(STORE_READ_PURR_GRACE_MS);
+    } else if (strcmp(reason, "replaced") != 0) {
+        sound_loop_stop(0);
+        if (strcmp(reason, "link_lost") == 0 || strcmp(reason, "read_error") == 0 ||
+            strcmp(reason, "reset") == 0) {
+            (void)sound_play(SOUND_SYNC_FAILED);
+        }
+    }
+}
+
 /* Ends a store.read, sent in full or not; `reason` set: a stream.closed event says why. */
 static void end_store_read(bool emit_closed, const char *reason)
 {
     if (!s_store_read.active) {
         return;
     }
+    store_read_sound(reason);
     const uint16_t sid = s_store_read.stream_id;
     const long long ms = (long long)((esp_timer_get_time() - s_store_read.started_us) / 1000);
     if (reason) {
@@ -661,6 +682,12 @@ static const char *store_problem_text(store_result_t r)
     return r == STORE_FULL ? "Storage full" : "Storage error";
 }
 
+/* A full store has its own sound (the cat's refusal); any other store problem is a failed recording. */
+static sound_id_t store_problem_sound(store_result_t r)
+{
+    return r == STORE_FULL ? SOUND_REFUSAL : SOUND_DICTATION_FAILED;
+}
+
 /* Runs on the pipeline's audio_tx task once the last packet left the sink. */
 static void local_capture_done(const audio_pipeline_stats_t *stats, void *ctx)
 {
@@ -694,7 +721,7 @@ static void start_local_capture(void)
     const store_result_t opened = store_begin(id, &s_local_store.id);
     if (opened != STORE_OK) {
         ESP_LOGW(TAG, "local capture refused: store %s", store_result_name(opened));
-        (void)sound_play(SOUND_DICTATION_FAILED);
+        (void)sound_play(store_problem_sound(opened));
         ui_status_set_error(store_problem_text(opened));
         note_activity();
         return;
@@ -766,7 +793,13 @@ static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
     s_local_capture.capturing = false; /* the pipeline may end on its own */
     s_local_capture.finishing = false;
     release_recording_pm_locks();
-    (void)sound_play(failed ? SOUND_DICTATION_FAILED : SOUND_DICTATION_FINISHED);
+    sound_id_t outcome = SOUND_DICTATION_FINISHED;
+    if (store_failed) {
+        outcome = store_problem_sound(s_local_store.cut != STORE_OK ? s_local_store.cut : s_local_store.finish);
+    } else if (failed) {
+        outcome = SOUND_DICTATION_FAILED;
+    }
+    (void)sound_play(outcome);
     restart_inactivity_timer();
     restart_deep_sleep_timer();
     render_display_state();
@@ -810,6 +843,8 @@ static void handle_wake_press(void)
     if (s_settings.local_trigger != LOCAL_TRIGGER_TOGGLE || !local_trigger_armed()) {
         ESP_LOGI(TAG, "wake press not replayed: local_trigger=%s",
                  settings_trigger_name(s_settings.local_trigger));
+        /* Nothing starts a recording, so the cat's waking up says the stick heard the press. */
+        (void)sound_play(SOUND_WAKE);
         return;
     }
     ESP_LOGI(TAG, "wake press: start the recording the waking click asked for");
@@ -1168,10 +1203,14 @@ static void handle_rpc_settings_set(bool has_id, double id_num, const cJSON *par
         send_rpc_error(has_id, id_num, "internal", "settings not saved");
         return;
     }
+    const bool changed = next.local_trigger != s_settings.local_trigger || next.volume != s_settings.volume;
     s_settings = next;
     (void)sound_set_volume(s_settings.volume);
-    ESP_LOGI(TAG, "settings.set local_trigger=%s volume=%d",
-             settings_trigger_name(s_settings.local_trigger), s_settings.volume);
+    ESP_LOGI(TAG, "settings.set local_trigger=%s volume=%d%s",
+             settings_trigger_name(s_settings.local_trigger), s_settings.volume, changed ? "" : " (unchanged)");
+    if (changed) {
+        (void)sound_play(SOUND_SETTING); /* at the new volume, so it also shows the level */
+    }
     send_rpc_result(has_id, id_num, settings_json());
 }
 
@@ -1675,6 +1714,11 @@ static void handle_rpc_store_read(bool has_id, double id_num, const cJSON *param
     s_store_read.active = true;
     ESP_LOGI(TAG, "store.read %08" PRIu32 " stream=%u from %" PRIu32 " of %" PRIu32 " bytes", id,
              s_store_read.stream_id, s_store_read.offset, s_store_read.size);
+    /* The first read of a sync announces it; the purr then runs until the last one ends (ADR-023). */
+    if (!sound_loop_active()) {
+        (void)sound_play(SOUND_SYNC_STARTED);
+    }
+    (void)sound_loop_start(SOUND_TRANSFER_RUNS);
 
     cJSON *res = cJSON_CreateObject();
     cJSON_AddNumberToObject(res, "stream_id", s_store_read.stream_id);
@@ -2236,6 +2280,7 @@ static void app_event_task(void *arg)
             note_activity();
             if (voice_ble_is_connected()) {
                 ui_status_flash_connected();
+                (void)sound_play(SOUND_LINK);
             }
             break;
         case APP_EVENT_BLE_DISCONNECTED:
@@ -2246,7 +2291,13 @@ static void app_event_task(void *arg)
                 (void)esp_timer_stop(s_handshake_timer);
             }
             release_ota_pm_locks();
+            /* A transfer cut by the drop already says so (transfer_aborted); the link chirp is for a quiet one. */
+            const bool was_reading = s_store_read.active;
             reset_runtime_state(false, NULL);
+            sound_loop_stop(0); /* also the purr's grace period after the last message */
+            if (!was_reading) {
+                (void)sound_play(SOUND_LINK);
+            }
             /* Advertising, or the recording screen of a local capture. */
             render_display_state();
             break;
