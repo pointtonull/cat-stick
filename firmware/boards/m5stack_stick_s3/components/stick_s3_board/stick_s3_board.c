@@ -30,7 +30,9 @@ static StaticSemaphore_t s_pmic_lock_buf;
 #define M5PM1_REG_GPIO_OUT 0x11
 #define M5PM1_REG_GPIO_IN 0x12
 #define M5PM1_REG_GPIO_DRV 0x13
+#define M5PM1_REG_GPIO_PUPD1 0x15
 #define M5PM1_REG_GPIO_FUNC0 0x16
+#define M5PM1_REG_GPIO_FUNC1 0x17
 #define M5PM1_REG_BAT_L 0x22
 #define M5PM1_REG_VIN_L 0x24
 #define M5PM1_REG_IRQ_STATUS1 0x40
@@ -358,9 +360,35 @@ esp_err_t stick_s3_board_clear_power_irqs(uint8_t *sys_status)
         return err;
     }
 
+    uint8_t gpio_status = 0;
+    uint8_t gpio_in = 0;
+    if (pmic_read_reg(M5PM1_REG_IRQ_STATUS1, &gpio_status) == ESP_OK && gpio_status) {
+        (void)pmic_read_reg(M5PM1_REG_GPIO_IN, &gpio_in);
+        ESP_LOGI(TAG, "PMIC gpio irq=0x%02x gpio_in=0x%02x", gpio_status, gpio_in);
+    }
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_write_reg(M5PM1_REG_IRQ_STATUS1, 0x00));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_write_reg(M5PM1_REG_IRQ_STATUS3, 0x00));
     return ESP_OK;
+}
+
+/* The BMI270's INT1 is wired to PM1 pin 4 (M5 StickS3 docs): as an IRQ input there, a rising or falling edge
+ * sets bit 4 of IRQ_STATUS1 and, unmasked, pulls the PM1's IRQ line (ESP GPIO13) low. */
+esp_err_t stick_s3_board_imu_irq(bool enable)
+{
+    ESP_RETURN_ON_FALSE(s_pmic_dev != NULL, ESP_ERR_INVALID_STATE, TAG, "PMIC unavailable");
+    const uint8_t pin4 = BIT(4);
+    ESP_RETURN_ON_ERROR(pmic_update_reg(M5PM1_REG_GPIO_MODE, pin4, 0), TAG, "pin 4 input");
+    ESP_RETURN_ON_ERROR(pmic_update_reg(M5PM1_REG_GPIO_PUPD1, 0x03, 0), TAG, "pin 4 no pull");
+    ESP_RETURN_ON_ERROR(pmic_update_reg(M5PM1_REG_GPIO_FUNC1, 0x03, enable ? 0x01 : 0x00), TAG, "pin 4 function");
+    ESP_RETURN_ON_ERROR(pmic_write_reg(M5PM1_REG_IRQ_STATUS1, 0x00), TAG, "clear gpio irq");
+    return pmic_update_reg(M5PM1_REG_IRQ_MASK1, enable ? pin4 : 0, enable ? 0 : pin4);
+}
+
+/* The PM1's input levels, bit 4 = the IMU's INT1 line. */
+esp_err_t stick_s3_board_gpio_in(uint8_t *levels)
+{
+    ESP_RETURN_ON_FALSE(s_pmic_dev != NULL, ESP_ERR_INVALID_STATE, TAG, "PMIC unavailable");
+    return pmic_read_reg(M5PM1_REG_GPIO_IN, levels);
 }
 
 void stick_s3_board_prepare_deep_sleep(void)

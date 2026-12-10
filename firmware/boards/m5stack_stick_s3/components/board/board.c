@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_sleep.h"
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -122,6 +123,91 @@ cleanup:
     return ret;
 }
 
+/* Pick-up wake probe (VoiceStick ADR-030): the BMI270 any-motion feature drives INT1, which is wired to PM1 pin 4,
+ * which raises the PM1's IRQ line (GPIO13). Register numbers are from Bosch's BMI270_SensorAPI. */
+#define BMI270_REG_INT_STATUS_0 0x1c
+#define BMI270_REG_FEAT_PAGE 0x2f
+#define BMI270_REG_FEATURES 0x30
+#define BMI270_REG_INT1_IO_CTRL 0x53
+#define BMI270_REG_INT_LATCH 0x55
+#define BMI270_REG_INT1_MAP_FEAT 0x56
+#define BMI270_FEAT_BLOCK_LEN 16
+#define BMI270_ANY_MOTION_OFFSET 0x0c /* in feature page 1: word 0 = duration | axes, word 1 = threshold | enable */
+#define BMI270_ANY_MOTION_INT BIT(6)
+
+static esp_err_t imu_write_reg(uint8_t reg, uint8_t value)
+{
+    const uint8_t data[] = {reg, value};
+    return i2c_master_transmit(s_imu_sensor->i2c_handle, data, sizeof(data), BMI270_IO_TIMEOUT_MS);
+}
+
+static esp_err_t imu_read_regs(uint8_t reg, uint8_t *data, size_t len)
+{
+    return i2c_master_transmit_receive(s_imu_sensor->i2c_handle, &reg, 1, data, len, BMI270_IO_TIMEOUT_MS);
+}
+
+/* threshold in 0.488 mg steps (0xAA = 83 mg), duration in 20 ms steps. */
+static esp_err_t imu_arm_any_motion(uint16_t threshold, uint16_t duration)
+{
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_PWR_CONF, 0), TAG, "BMI270 power save off");
+    esp_rom_delay_us(1000);
+    uint8_t block[BMI270_FEAT_BLOCK_LEN];
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_FEAT_PAGE, 1), TAG, "BMI270 feature page 1");
+    ESP_RETURN_ON_ERROR(imu_read_regs(BMI270_REG_FEATURES, block, sizeof(block)), TAG, "read feature page 1");
+    const uint16_t word0 = (uint16_t)((duration & 0x1fff) | (7u << 13)); /* x, y and z */
+    uint16_t word1 = (uint16_t)(block[BMI270_ANY_MOTION_OFFSET + 2] | (block[BMI270_ANY_MOTION_OFFSET + 3] << 8));
+    word1 = (uint16_t)((word1 & ~0x07ffu) | (threshold & 0x07ff) | 0x8000u); /* enable */
+    block[BMI270_ANY_MOTION_OFFSET] = (uint8_t)word0;
+    block[BMI270_ANY_MOTION_OFFSET + 1] = (uint8_t)(word0 >> 8);
+    block[BMI270_ANY_MOTION_OFFSET + 2] = (uint8_t)word1;
+    block[BMI270_ANY_MOTION_OFFSET + 3] = (uint8_t)(word1 >> 8);
+    uint8_t out[1 + BMI270_FEAT_BLOCK_LEN] = {BMI270_REG_FEATURES};
+    memcpy(out + 1, block, sizeof(block));
+    ESP_RETURN_ON_ERROR(i2c_master_transmit(s_imu_sensor->i2c_handle, out, sizeof(out), BMI270_IO_TIMEOUT_MS),
+                        TAG, "write feature page 1");
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_INT1_IO_CTRL, 0x0a), TAG, "INT1: output, active high, push-pull");
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_INT_LATCH, 0), TAG, "INT1 not latched");
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_INT1_MAP_FEAT, BMI270_ANY_MOTION_INT), TAG, "any-motion to INT1");
+    ESP_RETURN_ON_ERROR(bmi270_set_acce_odr(s_imu_sensor, BMI270_ACC_ODR_50_HZ), TAG, "BMI270 50 Hz");
+    ESP_RETURN_ON_ERROR(imu_write_reg(BMI270_REG_PWR_CTRL, BMI270_ACCEL_ENABLE), TAG, "BMI270 accelerometer on");
+    return imu_write_reg(BMI270_REG_PWR_CONF, BMI270_ADV_POWER_SAVE_AND_FIFO_SELF_WAKEUP);
+}
+
+/* Logs the IMU's own any-motion flag beside the PM1's pin 4 level, whenever either changes. */
+static void motion_probe_task(void *arg)
+{
+    (void)arg;
+    int last = -1;
+    for (;;) {
+        uint8_t status = 0;
+        uint8_t levels = 0;
+        if (imu_read_regs(BMI270_REG_INT_STATUS_0, &status, 1) == ESP_OK &&
+            stick_s3_board_gpio_in(&levels) == ESP_OK) {
+            const int now = ((status & BMI270_ANY_MOTION_INT) ? 1 : 0) | ((levels & BIT(4)) ? 2 : 0);
+            if (now != last) {
+                ESP_LOGI(TAG, "motion probe: imu any-motion=%d pm1 pin4=%d (int_status0=0x%02x gpio_in=0x%02x)",
+                         now & 1, (now >> 1) & 1, status, levels);
+                last = now;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void start_motion_probe(void)
+{
+    esp_err_t err = imu_arm_any_motion(0xAA, 2);
+    if (err == ESP_OK) {
+        err = stick_s3_board_imu_irq(true);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "motion probe not armed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "motion probe armed: any-motion 83 mg 40 ms -> INT1 -> PM1 pin 4 -> IRQ");
+    xTaskCreate(motion_probe_task, "motion_probe", 3072, NULL, 3, NULL);
+}
+
 const char *board_hardware_name(void)
 {
     return "stick_s3";
@@ -139,6 +225,9 @@ esp_err_t board_init(void)
     i2c_master_bus_handle_t bus = stick_s3_board_i2c_bus();
     if (bus) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(init_imu_sensor(bus));
+        if (s_imu_sensor) {
+            start_motion_probe();
+        }
     }
     return ESP_OK;
 }
