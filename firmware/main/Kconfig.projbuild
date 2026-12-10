@@ -36,6 +36,17 @@ menu "Voice Stick"
             long without a host connected. A connected host gets the normal
             timeout, and a running store.read holds it off.
 
+    config VOICE_STICK_HOLD_MS
+        int "How long primary is held before a local recording starts (milliseconds)"
+        range 200 2000
+        default 300
+        help
+            With the local_trigger setting hold, a press released before this
+            is a click: it wakes the device and records nothing. A press held
+            this long starts the recording (the start tone marks it) and the
+            release stops it. The button driver's own short-press time is
+            180 ms, so the least is 200.
+
     config VOICE_STICK_BLE_BATTERY_STATUS
         bool "Report battery status over BLE"
         default n

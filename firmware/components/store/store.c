@@ -337,6 +337,17 @@ store_result_t store_append(uint32_t seq, const uint8_t *data, uint16_t len)
     return r;
 }
 
+void store_set_gesture(uint8_t gesture)
+{
+    if (!lock()) {
+        return;
+    }
+    if (store_writer_is_open(&s_writer)) {
+        s_writer.gesture = gesture;
+    }
+    unlock();
+}
+
 store_result_t store_finish(store_message_t *out)
 {
     if (!lock()) {

@@ -43,6 +43,11 @@ store_result_t store_status(store_status_t *out);
 /* Opens a new message. STORE_FULL: too little room to start one;
  * STORE_NOT_READY: no store; STORE_IO: the file could not be created. */
 store_result_t store_begin(uint16_t stream_id, uint32_t *id_out);
+/* The gesture byte of the open message's trailer (protocol.md `gesture`): how the
+ * recording was started. 0 is the default, nothing is changed when no message is open. */
+#define STORE_GESTURE_NONE 0
+#define STORE_GESTURE_HOLD 2
+void store_set_gesture(uint8_t gesture);
 /* One Opus frame. STORE_FULL / STORE_IO: not written, and nothing more will be
  * (the message keeps what it has); STORE_NOT_READY: no message is open. */
 store_result_t store_append(uint32_t seq, const uint8_t *data, uint16_t len);

@@ -158,6 +158,30 @@ static void create_battery_ui(lv_obj_t *screen)
     lv_obj_align(s_battery_label, LV_ALIGN_TOP_RIGHT, 0, 4);
 }
 
+/* The error scene shows its message in a big font when it fits on one line (a short word such as
+ * "FULL"), and falls back to the normal hint font when it does not (VoiceStick ADR-028). Boards
+ * that do not build the big font keep the normal one. */
+#if LV_FONT_MONTSERRAT_36
+#define UI_ERROR_FONT (&lv_font_montserrat_36)
+#endif
+
+static const lv_font_t *hint_font_for(ui_status_icon_scene_t scene, const char *hint)
+{
+    if (s_compact) {
+        return &lv_font_montserrat_10;
+    }
+#ifdef UI_ERROR_FONT
+    if (scene == UI_STATUS_ICON_ERROR && hint && hint[0] &&
+        lv_text_get_width(hint, strlen(hint), UI_ERROR_FONT, 0) <= lv_obj_get_width(s_hint_label)) {
+        return UI_ERROR_FONT;
+    }
+#else
+    (void)scene;
+    (void)hint;
+#endif
+    return &lv_font_montserrat_14;
+}
+
 static void render_scene_locked(ui_status_icon_scene_t scene, const char *status, const char *hint)
 {
     if (!s_ready) {
@@ -168,8 +192,12 @@ static void render_scene_locked(ui_status_icon_scene_t scene, const char *status
 
     lv_label_set_text(s_status_label, status);
     lv_label_set_text(s_hint_label, hint ? hint : "");
+    const lv_font_t *hint_font = hint_font_for(scene, hint);
+    lv_obj_set_style_text_font(s_hint_label, hint_font, 0);
     if (scene == UI_STATUS_ICON_ERROR) {
-        lv_obj_set_height(s_hint_label, s_compact ? 22 : 42);
+        /* A big word is one line of its own height; a long message keeps two small lines. */
+        const bool big = !s_compact && hint_font != &lv_font_montserrat_14;
+        lv_obj_set_height(s_hint_label, big ? LV_SIZE_CONTENT : (s_compact ? 22 : 42));
         lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_DOT);
     } else {
         lv_obj_set_height(s_hint_label, LV_SIZE_CONTENT);

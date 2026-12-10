@@ -77,6 +77,7 @@ typedef enum {
 typedef enum {
     APP_EVENT_BUTTON_DOWN,
     APP_EVENT_BUTTON_UP,
+    APP_EVENT_BUTTON_LONG, /* held CONFIG_VOICE_STICK_HOLD_MS, sent only for primary */
     APP_EVENT_CONTROL_RPC,
     APP_EVENT_BLE_CONNECTED,
     APP_EVENT_BLE_DISCONNECTED,
@@ -204,6 +205,11 @@ static bool s_sync_wake;
 static bool s_woken_by_primary;
 /* Set by the button driver once primary went down after boot. */
 static volatile bool s_primary_down_seen;
+/* local_trigger hold (VoiceStick ADR-028): primary is down and was neither released
+ * nor held CONFIG_VOICE_STICK_HOLD_MS yet, so it is still a click or a recording. */
+static bool s_primary_pending;
+/* That press found the screen dimmed (resting) and lit it: if it is a click, the click woke the device. */
+static bool s_primary_woke_screen;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -680,7 +686,8 @@ static esp_err_t local_capture_sink(const audio_pipeline_packet_t *packet, void 
 
 static const char *store_problem_text(store_result_t r)
 {
-    return r == STORE_FULL ? "Storage full" : "Storage error";
+    /* One short word: the error scene shows it in a big font (ui_status.c); a long text stays small. */
+    return r == STORE_FULL ? "FULL" : "Storage error";
 }
 
 /* A full store has its own sound (the cat's refusal); any other store problem is a failed recording. */
@@ -727,6 +734,9 @@ static void start_local_capture(void)
         ui_status_set_error(store_problem_text(opened));
         note_activity();
         return;
+    }
+    if (s_settings.local_trigger == LOCAL_TRIGGER_HOLD) {
+        store_set_gesture(STORE_GESTURE_HOLD); /* the client reads it from the trailer (ADR-008) */
     }
     esp_err_t err = acquire_recording_pm_locks();
     if (err == ESP_OK) {
@@ -811,6 +821,20 @@ static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
     }
 }
 
+/* A press of primary released before CONFIG_VOICE_STICK_HOLD_MS: a click, which records nothing (ADR-028).
+ * It wakes the device: note_activity() lit a dimmed screen on the press, and the cat's waking up says
+ * so, as it does for the click that wakes the stick from deep sleep. Selecting an option waits for the
+ * options list that secondary's click cycles; there is none yet, so a click on a lit screen does nothing. */
+static void handle_primary_click(void)
+{
+    if (s_primary_woke_screen) {
+        ESP_LOGI(TAG, "primary click: woke the screen");
+        (void)sound_play(SOUND_WAKE);
+    } else {
+        ESP_LOGI(TAG, "primary click: nothing to select");
+    }
+}
+
 /* Returns true when the primary event belongs to the local trigger. */
 static bool handle_local_primary(bool down)
 {
@@ -824,11 +848,39 @@ static bool handle_local_primary(bool down)
     if (s_local_capture.finishing) {
         return true; /* the release of the stopping press, or a press during the drain */
     }
+    if (s_settings.local_trigger == LOCAL_TRIGGER_HOLD && local_trigger_armed()) {
+        /* A press is a click or a recording: only CONFIG_VOICE_STICK_HOLD_MS tells (ADR-028).
+         * The button driver's long-press event starts the recording, a release before it is a click. */
+        if (down) {
+            s_primary_pending = true;
+            return true;
+        }
+        if (s_primary_pending) {
+            s_primary_pending = false;
+            handle_primary_click();
+            return true;
+        }
+        return false;
+    }
+    s_primary_pending = false;
     if (!down || !local_trigger_armed()) {
         return false;
     }
     start_local_capture();
     return true;
+}
+
+/* primary was held CONFIG_VOICE_STICK_HOLD_MS with local_trigger hold: record until it is released. */
+static void handle_primary_long(void)
+{
+    if (!s_primary_pending) {
+        return; /* released already, or not the hold trigger */
+    }
+    s_primary_pending = false;
+    if (s_settings.local_trigger != LOCAL_TRIGGER_HOLD || !local_trigger_armed() || (s_buttons_mask & 1u) == 0) {
+        return;
+    }
+    start_local_capture();
 }
 
 /* The click that wakes the stick from deep sleep is over before the button
@@ -1920,6 +1972,10 @@ static void handle_button_event(const app_event_t *event)
     }
     const bool down = event->type == APP_EVENT_BUTTON_DOWN;
     const uint32_t bit = 1u << idx;
+    if (idx == 0 && down) {
+        /* note_activity() below lights the screen, so remember now whether this press found it resting. */
+        s_primary_woke_screen = s_display_dimmed || s_sync_wake;
+    }
     if (s_sync_wake) {
         /* A person is here: light the screen and use the normal timeouts. */
         s_sync_wake = false;
@@ -2143,6 +2199,13 @@ static void button_up_cb(void *button_handle, void *usr_data)
     queue_button_event(APP_EVENT_BUTTON_UP, button);
 }
 
+/* primary reached CONFIG_VOICE_STICK_HOLD_MS while still down (registered for button 0 only). */
+static void button_long_cb(void *button_handle, void *usr_data)
+{
+    (void)button_handle;
+    queue_button_event(APP_EVENT_BUTTON_LONG, (uint32_t)(uintptr_t)usr_data);
+}
+
 static void ble_connection_cb(bool connected)
 {
     queue_app_event(connected ? APP_EVENT_BLE_CONNECTED : APP_EVENT_BLE_DISCONNECTED);
@@ -2266,6 +2329,9 @@ static void app_event_task(void *arg)
         case APP_EVENT_BUTTON_DOWN:
         case APP_EVENT_BUTTON_UP:
             handle_button_event(&event);
+            break;
+        case APP_EVENT_BUTTON_LONG:
+            handle_primary_long();
             break;
         case APP_EVENT_CONTROL_RPC:
             handle_control_rpc(event.json);
@@ -2428,6 +2494,15 @@ static esp_err_t init_buttons(void)
                                      button_up_cb, index);
         if (err != ESP_OK) {
             return err;
+        }
+        if (i == 0) {
+            /* The hold that starts a local recording (local_trigger hold, ADR-028). */
+            button_event_args_t hold = {.long_press = {.press_time = CONFIG_VOICE_STICK_HOLD_MS}};
+            err = iot_button_register_cb(s_button_handles[i], BUTTON_LONG_PRESS_START, &hold,
+                                         button_long_cb, index);
+            if (err != ESP_OK) {
+                return err;
+            }
         }
     }
 

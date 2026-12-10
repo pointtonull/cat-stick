@@ -455,7 +455,7 @@ Device settings kept in NVS (namespace `vs_settings`), so they survive reboots, 
 {"id": 31, "result": {"local_trigger": "hold", "volume": 60}}
 ```
 
-- `local_trigger`: `"off"`, `"toggle"` (default) or `"hold"`. When it is not `off`, `primary` records on the device itself whenever no host `audio_in` or `input` stream is armed, with or without a BLE link: `toggle` starts on a press and stops on the next press, `hold` stops on release. A host stream takes the button back while it is armed; a local recording and a host recording exclude each other. Until the device stores recordings, a local recording is captured and discarded.
+- `local_trigger`: `"off"`, `"toggle"` or `"hold"` (default, VoiceStick ADR-028; a stick that saved another value keeps it). When it is not `off`, `primary` records on the device itself whenever no host `audio_in` or `input` stream is armed, with or without a BLE link: `toggle` starts on a press and stops on the next press; `hold` starts once the press has lasted `CONFIG_VOICE_STICK_HOLD_MS` (300 ms; the start tone marks it) and stops on release, and a press released sooner is a click, which records nothing: it wakes a resting screen (the wake sound) and has nothing else to do yet. A host stream takes the button back while it is armed; a local recording and a host recording exclude each other. Until the device stores recordings, a local recording is captured and discarded.
 - `volume`: integer 0 through 75, percent of the codec output for tones (default 60; 0 silences them).
 - A missing params object, no known key, an unknown trigger name or a volume out of range returns `invalid_params`; a failed NVS write returns `internal`.
 
@@ -480,9 +480,9 @@ The board records on its own (`local_trigger`) and keeps each message in flash a
     - `frames`;
     - `flags`: bit0 recovered after a reset, bit1 cut short because the store was full, bit2 cut short by a write error;
     - `gesture`: how the recording was started, the same byte as in the file's trailer (VoiceStick ADR-008):
-      - 0: not recorded. This firmware writes 0 until its button gestures are built.
-      - 1: click.
-      - 2: hold.
+      - 0: not recorded: a toggle recording, a host-armed one, or a message recovered after a reset.
+      - 1: click. Not written yet: a click records nothing in `hold` mode (ADR-028).
+      - 2: hold. Written by a `hold` recording.
       - 3: double click. The host transcribes it with its best model.
       - 4: secondary hold, the secondary button held for the whole recording. The host sends it to its secondary
         pipeline (paste, a listed command or a question) instead of its task list (VoiceStick ADR-021).
@@ -699,7 +699,7 @@ Replenishes downlink frame credits as the device drains its playback buffer:
   - VoiceStick C3 turns off its status LED while waiting for the host and enters deep sleep after 60 minutes idle on battery (or 1 minute while disconnected).
   - Active leased streams (`imu`), active audio capture, or OTA prevent deep sleep.
   - Waking from deep sleep via the front button boots cleanly, reconnects BLE, and goes through the standard App initialization handshake before any voice or game streams run.
-  - With the `local_trigger` setting `toggle`, the click that wakes the device also starts a local recording once it has booted (about 1.5 s later; the start tone marks it), even though the button was released before the firmware could see it. A press still held when the buttons are read is handled as a normal press (`hold` records until its release).
+  - With the `local_trigger` setting `toggle`, the click that wakes the device also starts a local recording once it has booted (about 1.5 s later; the start tone marks it), even though the button was released before the firmware could see it. A press still held when the buttons are read is handled as a normal press (`hold` records once it has lasted `CONFIG_VOICE_STICK_HOLD_MS` since the driver saw it, until its release). With `hold` the waking click, which the firmware never sees, only plays the wake sound.
   - **Sync wake (fork)**: while the store holds at least one message, deep sleep also arms a timer (`CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S`, 1 hour). The timer wake keeps the display dark and advertises; with no host connected it sleeps again after `CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S` (10 s). A connected host gets the normal timeouts, and a running `store.read` holds off sleep. A button press ends the sync wake (display on, normal timeouts). An empty store sleeps until a button or USB wakes it.
 
 ### BLE Link Parameters & Power Strategy

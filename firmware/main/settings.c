@@ -21,7 +21,7 @@ static const char *const k_trigger_names[] = {
 
 static void set_defaults(settings_t *out)
 {
-    out->local_trigger = LOCAL_TRIGGER_TOGGLE;
+    out->local_trigger = LOCAL_TRIGGER_HOLD; /* VoiceStick ADR-028: hold records, a click only wakes */
     out->volume = SOUND_VOLUME_DEFAULT;
 }
 
