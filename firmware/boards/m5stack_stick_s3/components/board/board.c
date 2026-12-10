@@ -269,11 +269,12 @@ bool board_battery_critical(void)
 
 esp_err_t board_prepare_deep_sleep(bool usb_wake_only)
 {
-    /* The PMIC handles USB insertion; the front button always wakes. */
+    /* The PMIC handles USB insertion; both buttons wake the stick (VoiceStick ADR-030). */
     (void)usb_wake_only;
-    const gpio_num_t wake_gpio = STICK_S3_PIN_BUTTON_FRONT;
-    if (!esp_sleep_is_valid_wakeup_gpio(wake_gpio)) {
-        ESP_LOGE(TAG, "GPIO%d cannot wake from deep sleep", wake_gpio);
+    const gpio_num_t front = STICK_S3_PIN_BUTTON_FRONT;
+    const gpio_num_t side = STICK_S3_PIN_BUTTON_SIDE;
+    if (!esp_sleep_is_valid_wakeup_gpio(front) || !esp_sleep_is_valid_wakeup_gpio(side)) {
+        ESP_LOGE(TAG, "GPIO%d or GPIO%d cannot wake from deep sleep", front, side);
         return ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -284,34 +285,43 @@ esp_err_t board_prepare_deep_sleep(bool usb_wake_only)
        this the chip can wake immediately from an unrelated trigger. */
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
-    /* Keep RTC peripherals powered so the internal pull-up on the wake pin
-       remains effective in deep sleep; combined with the explicit RTC pull-up
-       below this prevents the pin from floating low and self-waking. */
+    /* Keep RTC peripherals powered so the internal pull-up on the wake pins
+       remains effective in deep sleep; combined with the explicit RTC pull-ups
+       below this prevents a pin from floating low and self-waking. */
     (void)esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-    (void)rtc_gpio_pulldown_dis(wake_gpio);
-    (void)rtc_gpio_pullup_en(wake_gpio);
+    (void)rtc_gpio_pulldown_dis(front);
+    (void)rtc_gpio_pullup_en(front);
+    (void)rtc_gpio_pulldown_dis(side);
+    (void)rtc_gpio_pullup_en(side);
 
-    esp_err_t err = esp_sleep_enable_ext1_wakeup_io(1ULL << wake_gpio,
-                                                    ESP_EXT1_WAKEUP_ANY_LOW);
+    /* Wait for the wake pins to settle high (button release bounce, parasitic
+       capacitance, etc.). If the front one stays low we would just wake up
+       immediately after esp_deep_sleep_start(), so abort and retry later. A side
+       button still low (pressed against a pocket, say) is left out of the mask
+       instead: it must not keep the stick from sleeping. */
+    int wait_ms = 0;
+    while ((gpio_get_level(front) == 0 || gpio_get_level(side) == 0) && wait_ms < 200) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        wait_ms += 10;
+    }
+    if (gpio_get_level(front) == 0) {
+        ESP_LOGW(TAG, "front button still low after %d ms, abort deep sleep", wait_ms);
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint64_t wake_mask = 1ULL << front;
+    if (gpio_get_level(side) == 0) {
+        ESP_LOGW(TAG, "side button still low after %d ms, it will not wake the stick", wait_ms);
+    } else {
+        wake_mask |= 1ULL << side;
+    }
+
+    esp_err_t err = esp_sleep_enable_ext1_wakeup_io(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "enable deep sleep wake failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    /* Wait for the wake pin to settle high (button release bounce, parasitic
-       capacitance, etc.). If it stays low we would just wake up immediately
-       after esp_deep_sleep_start(), so abort and retry later. */
-    int wait_ms = 0;
-    while (gpio_get_level(wake_gpio) == 0 && wait_ms < 200) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        wait_ms += 10;
-    }
-    if (gpio_get_level(wake_gpio) == 0) {
-        ESP_LOGW(TAG, "front button still low after %d ms, abort deep sleep", wait_ms);
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    ESP_LOGI(TAG, "deep sleep armed (wait_ms=%d), wake on front button GPIO%d low",
-             wait_ms, wake_gpio);
+    ESP_LOGI(TAG, "deep sleep armed (wait_ms=%d), wake on GPIO mask 0x%llx low",
+             wait_ms, (unsigned long long)wake_mask);
     return ESP_OK;
 }

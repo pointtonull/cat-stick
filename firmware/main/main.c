@@ -203,13 +203,22 @@ static bool s_display_dimmed;
 static bool s_sync_wake;
 /* The front button woke the stick from deep sleep (ADR-011). */
 static bool s_woken_by_primary;
+/* The side button woke it (ADR-030). */
+static bool s_woken_by_secondary;
+/* Which RTC pins woke it, as a bit mask of GPIO numbers (device.get_boot). */
+static uint64_t s_wake_ext1_status;
 /* Set by the button driver once primary went down after boot. */
 static volatile bool s_primary_down_seen;
+/* The same for secondary. */
+static volatile bool s_secondary_down_seen;
 /* local_trigger hold (VoiceStick ADR-028): primary is down and was neither released
  * nor held CONFIG_VOICE_STICK_HOLD_MS yet, so it is still a click or a recording. */
 static bool s_primary_pending;
 /* That press found the screen dimmed (resting) and lit it: if it is a click, the click woke the device. */
 static bool s_primary_woke_screen;
+/* The same for secondary (ADR-030), and when its press began, for telling a click from the pairing hold. */
+static bool s_secondary_woke_screen;
+static int64_t s_secondary_press_ms = -1;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -835,6 +844,21 @@ static void handle_primary_click(void)
     }
 }
 
+/* A click on the side button (VoiceStick ADR-030). Its press lit a resting screen (note_activity), and the
+ * cat's waking up says so, as for primary's click. On a lit screen it will step through the options list. */
+static void handle_secondary_click(void)
+{
+    if (local_capture_busy() || s_audio_stream.capturing || s_ota_updating) {
+        return; /* a recording is under way: the side button has nothing to say */
+    }
+    if (s_secondary_woke_screen) {
+        ESP_LOGI(TAG, "secondary click: woke the screen");
+        (void)sound_play(SOUND_WAKE);
+        return;
+    }
+    ESP_LOGI(TAG, "secondary click: no options yet");
+}
+
 /* Returns true when the primary event belongs to the local trigger. */
 static bool handle_local_primary(bool down)
 {
@@ -888,8 +912,18 @@ static void handle_primary_long(void)
  * (ADR-011). In toggle mode it starts the recording once the app is up; the
  * start tone says when to speak. A press still held when the driver started
  * is reported by the driver, so it is never replayed here. */
-static void handle_wake_press(void)
+static void handle_wake_press(uint32_t button)
 {
+    if (button == 1) {
+        /* The side button never records (ADR-030): its waking click only says the stick heard it. */
+        if (s_secondary_down_seen || gpio_get_level(s_buttons[1].gpio) == 0) {
+            ESP_LOGI(TAG, "side wake press: the button driver reports it");
+            return;
+        }
+        ESP_LOGI(TAG, "side wake press: the cat wakes up");
+        (void)sound_play(SOUND_WAKE);
+        return;
+    }
     if (s_primary_down_seen || gpio_get_level(s_buttons[0].gpio) == 0) {
         ESP_LOGI(TAG, "wake press: the button driver reports it");
         return;
@@ -1038,6 +1072,7 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
     cJSON *res = cJSON_CreateObject();
     cJSON_AddNumberToObject(res, "reset_reason", s_reset_reason);
     cJSON_AddNumberToObject(res, "wakeup_causes", s_wake_causes);
+    cJSON_AddNumberToObject(res, "wakeup_ext1", (double)s_wake_ext1_status);
     cJSON_AddNumberToObject(res, "uptime_ms", (double)(esp_timer_get_time() / 1000));
     cJSON_AddNumberToObject(res, "boots", s_boot_trace.boots);
     cJSON_AddNumberToObject(res, "last_reset", s_boot_trace.last_reset);
@@ -1976,6 +2011,18 @@ static void handle_button_event(const app_event_t *event)
         /* note_activity() below lights the screen, so remember now whether this press found it resting. */
         s_primary_woke_screen = s_display_dimmed || s_sync_wake;
     }
+    bool secondary_click = false;
+    if (idx == 1) {
+        /* A side press shorter than the pairing hold is a click (ADR-030); it records nothing. */
+        if (down) {
+            s_secondary_woke_screen = s_display_dimmed || s_sync_wake;
+            s_secondary_press_ms = event->timestamp_ms;
+        } else {
+            secondary_click = s_secondary_press_ms >= 0 &&
+                (int64_t)event->timestamp_ms - s_secondary_press_ms < PAIRING_HOLD_MS;
+            s_secondary_press_ms = -1;
+        }
+    }
     if (s_sync_wake) {
         /* A person is here: light the screen and use the normal timeouts. */
         s_sync_wake = false;
@@ -1993,6 +2040,9 @@ static void handle_button_event(const app_event_t *event)
 
     if (idx == 0 && handle_local_primary(down)) {
         return;
+    }
+    if (secondary_click) {
+        handle_secondary_click();
     }
 
     if (!voice_ble_has_active_link()) {
@@ -2176,6 +2226,8 @@ static void button_down_cb(void *button_handle, void *usr_data)
     const uint32_t button = (uint32_t)(uintptr_t)usr_data;
     if (button == 0) {
         s_primary_down_seen = true;
+    } else if (button == 1) {
+        s_secondary_down_seen = true;
     }
 #if CONFIG_IDF_TARGET_ESP32C3
     if (!s_button_pm_locked[button]) {
@@ -2446,7 +2498,7 @@ static void app_event_task(void *arg)
             }
             break;
         case APP_EVENT_WAKE_PRESS:
-            handle_wake_press();
+            handle_wake_press(event.button);
             break;
         }
     }
@@ -2689,8 +2741,11 @@ void app_main(void)
     voice_ble_set_ota_callback(ble_ota_cb);
     ESP_ERROR_CHECK(init_buttons());
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
-    s_woken_by_primary = (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) != 0 &&
-                         (esp_sleep_get_ext1_wakeup_status() & (1ULL << s_buttons[0].gpio)) != 0;
+    if ((wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) != 0) {
+        s_wake_ext1_status = esp_sleep_get_ext1_wakeup_status();
+    }
+    s_woken_by_primary = (s_wake_ext1_status & (1ULL << s_buttons[0].gpio)) != 0;
+    s_woken_by_secondary = s_button_count > 1 && (s_wake_ext1_status & (1ULL << s_buttons[1].gpio)) != 0;
 #endif
 
     esp_err_t err = voice_ble_init();
@@ -2746,7 +2801,9 @@ void app_main(void)
 
     if (s_woken_by_primary) {
         /* Queued behind any press the driver reported during boot. */
-        queue_app_event(APP_EVENT_WAKE_PRESS);
+        queue_button_event(APP_EVENT_WAKE_PRESS, 0);
+    } else if (s_woken_by_secondary) {
+        queue_button_event(APP_EVENT_WAKE_PRESS, 1);
     }
     ESP_LOGI(TAG, "app ready: handling events");
     xTaskNotifyGive(s_app_event_task);

@@ -484,8 +484,9 @@ The board records on its own (`local_trigger`) and keeps each message in flash a
       - 1: click. Not written yet: a click records nothing in `hold` mode (ADR-028).
       - 2: hold. Written by a `hold` recording.
       - 3: double click. The host transcribes it with its best model.
-      - 4: secondary hold, the secondary button held for the whole recording. The host sends it to its secondary
-        pipeline (paste, a listed command or a question) instead of its task list (VoiceStick ADR-021).
+      - 4: reserved. It was meant for the secondary button held for the whole recording (VoiceStick ADR-021), but
+        the firmware never writes it, and since ADR-030 only the primary button records: the secondary one wakes
+        the stick, steps through its options and opens pairing.
       - Other values are reserved, and a host treats them as 0.
   - Otherwise the entry has `"damaged": true`. It can still be read and deleted.
   - A message that is still recording is never listed.
