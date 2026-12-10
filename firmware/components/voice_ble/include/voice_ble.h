@@ -97,6 +97,14 @@ void voice_ble_check_fast_interval(void);
  * the next normal-interval request, which every new link makes 3 s after it connects. */
 unsigned voice_ble_slave_latency(void);
 void voice_ble_set_slave_latency(unsigned latency);
+/* What the stick asks for 3 s after a link comes up (test knob, kept in RAM until reboot, ADR-020): the build's Kconfig
+ * range (25-37 units, 31.25-46.25 ms, on the StickS3), nothing at all, or 30-45 ms. A change applies from the next link's
+ * request. */
+#define VOICE_BLE_NORMAL_LINK_DEFAULT 0
+#define VOICE_BLE_NORMAL_LINK_SKIP 1
+#define VOICE_BLE_NORMAL_LINK_WIDE 2
+unsigned voice_ble_normal_link(void);
+void voice_ble_set_normal_link(unsigned mode);
 /* The controller's modem sleep between radio events: on at boot; a change is kept in RAM until reboot (ADR-020). */
 bool voice_ble_modem_sleep(void);
 esp_err_t voice_ble_set_modem_sleep(bool enable);
