@@ -62,6 +62,21 @@ static lv_obj_t *s_battery_shell;
 static lv_obj_t *s_battery_fill;
 static lv_obj_t *s_battery_tip;
 static lv_obj_t *s_battery_label;
+/* The side button's options list (VoiceStick ADR-030): no cat; the option's name, one big word, a line of
+ * detail, a dot per option and what the main button does. Every other scene hides these. */
+#define UI_OPTION_DOTS_MAX 6
+#define UI_OPTION_NAME_Y 44    /* offsets in the padded screen, so 8 px less than the mock-ups' screen rows */
+#define UI_OPTION_BIG_Y 84
+#define UI_OPTION_DETAIL_Y 142
+#define UI_OPTION_DOTS_Y 185
+#define UI_OPTION_DOT_SIZE 6
+#define UI_OPTION_DOT_GAP 14
+#define UI_COLOR_DOT_OFF 0x4a5a72
+#define UI_COLOR_OPTION_HINT 0x8fb8ff
+static lv_obj_t *s_option_big;
+static lv_obj_t *s_option_detail;
+static lv_obj_t *s_option_dots[UI_OPTION_DOTS_MAX];
+static bool s_option_view;
 static ui_status_icons_t s_icons;
 static ui_status_icon_scene_t s_scene = UI_STATUS_ICON_BOOT;
 static char s_status_text[UI_STATUS_TEXT_MAX] = "Booting";
@@ -163,6 +178,9 @@ static void create_battery_ui(lv_obj_t *screen)
  * that do not build the big font keep the normal one. */
 #if LV_FONT_MONTSERRAT_36
 #define UI_ERROR_FONT (&lv_font_montserrat_36)
+#define UI_OPTION_BIG_FONT (&lv_font_montserrat_36)
+#else
+#define UI_OPTION_BIG_FONT (&lv_font_montserrat_16)
 #endif
 
 static const lv_font_t *hint_font_for(ui_status_icon_scene_t scene, const char *hint)
@@ -182,12 +200,28 @@ static const lv_font_t *hint_font_for(ui_status_icon_scene_t scene, const char *
     return &lv_font_montserrat_14;
 }
 
+/* Back from the options view: hide its extra objects and put the status label where the scenes have it. */
+static void leave_option_view_locked(void)
+{
+    if (!s_option_view) {
+        return;
+    }
+    s_option_view = false;
+    lv_obj_add_flag(s_option_big, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_option_detail, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < UI_OPTION_DOTS_MAX; i++) {
+        lv_obj_add_flag(s_option_dots[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_align(s_status_label, LV_ALIGN_TOP_MID, 0, s_compact ? 77 : 178);
+}
+
 static void render_scene_locked(ui_status_icon_scene_t scene, const char *status, const char *hint)
 {
     if (!s_ready) {
         return;
     }
 
+    leave_option_view_locked();
     ui_status_icons_apply(&s_icons, scene);
 
     lv_label_set_text(s_status_label, status);
@@ -282,6 +316,35 @@ static void create_status_ui(int width)
     lv_obj_set_style_text_color(s_hint_label, lv_color_hex(UI_COLOR_HINT), 0);
     lv_label_set_text(s_hint_label, "Starting up");
     lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+    if (!s_compact) {
+        s_option_big = lv_label_create(s_screen);
+        lv_obj_set_style_text_font(s_option_big, UI_OPTION_BIG_FONT, 0);
+        lv_obj_set_style_text_color(s_option_big, lv_color_hex(UI_COLOR_TEXT), 0);
+        lv_obj_set_style_text_align(s_option_big, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(s_option_big, LV_LABEL_LONG_CLIP);
+        lv_obj_set_width(s_option_big, width - 16);
+        lv_obj_align(s_option_big, LV_ALIGN_TOP_MID, 0, UI_OPTION_BIG_Y);
+        lv_obj_add_flag(s_option_big, LV_OBJ_FLAG_HIDDEN);
+
+        /* As wide as the screen, not its padded width: "off / low / med / high" is 124 px at 12 px. */
+        s_option_detail = lv_label_create(s_screen);
+        lv_obj_add_flag(s_option_detail, LV_OBJ_FLAG_FLOATING);
+        lv_obj_set_style_text_font(s_option_detail, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(s_option_detail, lv_color_hex(UI_COLOR_HINT), 0);
+        lv_obj_set_style_text_align(s_option_detail, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(s_option_detail, LV_LABEL_LONG_CLIP);
+        lv_obj_set_width(s_option_detail, width);
+        lv_obj_align(s_option_detail, LV_ALIGN_TOP_MID, 0, UI_OPTION_DETAIL_Y);
+        lv_obj_add_flag(s_option_detail, LV_OBJ_FLAG_HIDDEN);
+
+        for (int i = 0; i < UI_OPTION_DOTS_MAX; i++) {
+            s_option_dots[i] = create_blob(s_screen, UI_OPTION_DOT_SIZE, UI_OPTION_DOT_SIZE,
+                                           lv_color_hex(UI_COLOR_DOT_OFF));
+            lv_obj_add_flag(s_option_dots[i], LV_OBJ_FLAG_FLOATING);
+            lv_obj_add_flag(s_option_dots[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     s_ready = true;
     render_current_locked();
@@ -563,4 +626,53 @@ void ui_status_set_error(const char *message)
 {
     ESP_LOGE(TAG, "%s", message ? message : "unknown error");
     set_scene(UI_STATUS_ICON_ERROR, "", message ? message : "Unknown error");
+}
+
+/* The side button's options list, in the layout Carlos ranked first (ADR-030, 2026-12-10): no cat, the
+ * option's name small, its word big, a line of detail, a dot per option, and the main button's action in
+ * blue at the bottom. It is drawn over the current scene without changing it: the next set_scene() or
+ * render_current_locked() brings the scene back. A small screen has no room for it and shows the name
+ * and the word as a plain scene. */
+void ui_status_set_option(const ui_status_option_t *option)
+{
+    if (!option || option->count < 1 || option->index < 0 || option->index >= option->count) {
+        return;
+    }
+    ESP_LOGD(TAG, "option %d/%d %s", option->index + 1, option->count, option->names[option->index]);
+
+    _lock_acquire(&s_lvgl_lock);
+    if (s_compact) {
+        render_scene_locked(UI_STATUS_ICON_NONE, option->names[option->index], option->big);
+        _lock_release(&s_lvgl_lock);
+        return;
+    }
+    if (!s_ready) {
+        _lock_release(&s_lvgl_lock);
+        return;
+    }
+    /* The scene's colours, fonts and the hint's place, with no cat; then what is only the options'. */
+    render_scene_locked(UI_STATUS_ICON_NONE, option->names[option->index], option->hint);
+    s_option_view = true;
+    lv_obj_set_style_text_color(s_status_label, lv_color_hex(UI_COLOR_MUTED), 0);
+    lv_obj_align(s_status_label, LV_ALIGN_TOP_MID, 0, UI_OPTION_NAME_Y);
+    lv_obj_set_style_text_color(s_hint_label, lv_color_hex(UI_COLOR_OPTION_HINT), 0);
+
+    lv_label_set_text(s_option_big, option->big ? option->big : "");
+    lv_obj_remove_flag(s_option_big, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_option_detail, option->detail ? option->detail : "");
+    lv_obj_remove_flag(s_option_detail, LV_OBJ_FLAG_HIDDEN);
+
+    const int dots = MIN(option->count, UI_OPTION_DOTS_MAX);
+    for (int i = 0; i < UI_OPTION_DOTS_MAX; i++) {
+        lv_obj_t *dot = s_option_dots[i];
+        if (i >= dots) {
+            lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_set_style_bg_color(dot, lv_color_hex(i == option->index ? UI_COLOR_TEXT : UI_COLOR_DOT_OFF), 0);
+        /* Centred as a row: dot i sits (i - (dots - 1) / 2) gaps from the middle. */
+        lv_obj_align(dot, LV_ALIGN_TOP_MID, (2 * i - (dots - 1)) * UI_OPTION_DOT_GAP / 2, UI_OPTION_DOTS_Y);
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
+    }
+    _lock_release(&s_lvgl_lock);
 }

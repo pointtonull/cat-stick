@@ -95,6 +95,7 @@ typedef enum {
     APP_EVENT_LOCAL_CAPTURE_DONE,
     APP_EVENT_LOCAL_CAPTURE_CUT,
     APP_EVENT_WAKE_PRESS,
+    APP_EVENT_OPTIONS_TIMEOUT,
 } app_event_type_t;
 
 typedef struct {
@@ -219,6 +220,17 @@ static bool s_primary_woke_screen;
 /* The same for secondary (ADR-030), and when its press began, for telling a click from the pairing hold. */
 static bool s_secondary_woke_screen;
 static int64_t s_secondary_press_ms = -1;
+/* The options list a side click steps through and a main click picks from (ADR-030). */
+typedef enum {
+    OPTION_SYNC,
+    OPTION_STATUS,
+    OPTION_VOLUME,
+    OPTION_PAIRING,
+    OPTION_COUNT,
+} option_t;
+static bool s_options_open;
+static option_t s_option;
+static esp_timer_handle_t s_options_timer;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -272,6 +284,8 @@ static TaskHandle_t s_app_event_task;
 static void update_battery_status(void);
 static void update_ble_link_speed(void);
 static void render_display_state(void);
+static void end_options(void);
+static void render_option(void);
 
 static uint64_t now_timestamp_ms(void)
 {
@@ -472,7 +486,12 @@ static void render_display_state(void)
         return;
     }
     if (s_local_capture.capturing) {
+        end_options();
         ui_status_set_recording(s_local_capture.stream_id);
+        return;
+    }
+    if (s_options_open) {
+        render_option();
         return;
     }
     if (!voice_ble_is_connected()) {
@@ -830,33 +849,185 @@ static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
     }
 }
 
+/* The options list (VoiceStick ADR-030): Sync now, Status, Volume, Pairing. A side click on a lit screen opens
+ * it and steps on; a main click picks the shown one; it closes by itself after OPTIONS_TIMEOUT_US. */
+#define OPTIONS_TIMEOUT_US (10 * 1000 * 1000)
+
+/* Volume as a word: the levels the main click steps through, in tone volume percent (SOUND_VOLUME_MAX is 75). */
+static const int s_volume_levels[] = {0, 25, 50, 75};
+static const char *const s_volume_names[] = {"OFF", "LOW", "MED", "HIGH"};
+#define VOLUME_LEVELS (sizeof(s_volume_levels) / sizeof(s_volume_levels[0]))
+
+static const char *const s_option_names[OPTION_COUNT] = {"Sync now", "Status", "Volume", "Pairing"};
+
+/* The level nearest to the saved volume, which an app may have set to any value. */
+static size_t volume_level_index(int volume)
+{
+    size_t best = 0;
+    for (size_t i = 1; i < VOLUME_LEVELS; i++) {
+        if (abs(s_volume_levels[i] - volume) < abs(s_volume_levels[best] - volume)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void restart_options_timer(void)
+{
+    if (s_options_timer) {
+        (void)esp_timer_stop(s_options_timer);
+        (void)esp_timer_start_once(s_options_timer, OPTIONS_TIMEOUT_US);
+    }
+}
+
+/* The list is over: no redraw, the caller draws what comes next. */
+static void end_options(void)
+{
+    s_options_open = false;
+    if (s_options_timer) {
+        (void)esp_timer_stop(s_options_timer);
+    }
+}
+
+static void render_option(void)
+{
+    char big[8];
+    char detail[40];
+    const char *hint = "Main: choose";
+    const bool linked = voice_ble_has_active_link();
+    switch (s_option) {
+    case OPTION_SYNC:
+        snprintf(big, sizeof(big), "SYNC");
+        snprintf(detail, sizeof(detail), "%s", linked ? "Mac is linked" : "find your Mac");
+        break;
+    case OPTION_STATUS: {
+        store_status_t status;
+        const bool known = store_status(&status) == STORE_OK;
+        if (s_battery_valid) {
+            snprintf(big, sizeof(big), "%d%%", s_battery_percent);
+        } else {
+            snprintf(big, sizeof(big), "--%%");
+        }
+        if (!known) {
+            snprintf(detail, sizeof(detail), "messages unknown");
+        } else if (status.messages == 0) {
+            snprintf(detail, sizeof(detail), "no messages");
+        } else {
+            snprintf(detail, sizeof(detail), "%" PRIu32 " waiting", status.messages);
+        }
+        hint = "Main: back";
+        break;
+    }
+    case OPTION_VOLUME:
+        snprintf(big, sizeof(big), "%s", s_volume_names[volume_level_index(s_settings.volume)]);
+        snprintf(detail, sizeof(detail), "off / low / med / high");
+        hint = "Main: change";
+        break;
+    case OPTION_PAIRING:
+    default:
+        snprintf(big, sizeof(big), "PAIR");
+        snprintf(detail, sizeof(detail), "%s", linked ? "unlink the Mac first" : "open for a new Mac");
+        hint = "Main: open";
+        break;
+    }
+    const ui_status_option_t option = {
+        .index = (int)s_option,
+        .count = OPTION_COUNT,
+        .names = s_option_names,
+        .big = big,
+        .detail = detail,
+        .hint = hint,
+    };
+    ui_status_set_option(&option);
+}
+
+/* A side click on a lit screen: open the list at its first option, or step to the next (after Pairing, Sync
+ * now again). Only with the local trigger on: off hands both buttons to the host. */
+static void step_option(void)
+{
+    if (s_settings.local_trigger == LOCAL_TRIGGER_OFF) {
+        return;
+    }
+    s_option = s_options_open ? (option_t)((s_option + 1) % OPTION_COUNT) : OPTION_SYNC;
+    s_options_open = true;
+    ESP_LOGI(TAG, "options: %s", s_option_names[s_option]);
+    restart_options_timer();
+    render_option();
+}
+
+/* A main click while the list is open: do the shown option. */
+static void select_option(void)
+{
+    ESP_LOGI(TAG, "options: picked %s", s_option_names[s_option]);
+    switch (s_option) {
+    case OPTION_SYNC:
+        /* The stick advertises whenever it is awake and has no host, and the press restarted the sleep timers:
+         * the Mac, which syncs each time it sees the stick advertise, has the next minute to do it. */
+        end_options();
+        (void)sound_play(SOUND_SETTING);
+        render_display_state();
+        break;
+    case OPTION_STATUS:
+        end_options();
+        render_display_state();
+        break;
+    case OPTION_VOLUME: {
+        const size_t next = (volume_level_index(s_settings.volume) + 1) % VOLUME_LEVELS;
+        settings_t updated = s_settings;
+        updated.volume = s_volume_levels[next];
+        if (settings_save(&updated) != ESP_OK) {
+            ESP_LOGE(TAG, "options: volume not saved");
+            (void)sound_play(SOUND_REFUSAL);
+            break;
+        }
+        s_settings = updated;
+        (void)sound_set_volume(s_settings.volume);
+        (void)sound_play(SOUND_SETTING); /* at the new level, so it also shows it */
+        restart_options_timer();
+        render_option();
+        break;
+    }
+    case OPTION_PAIRING:
+    default:
+        if (voice_ble_has_active_link()) {
+            (void)sound_play(SOUND_REFUSAL); /* a window opens only with no host linked */
+            break;
+        }
+        end_options();
+        voice_ble_open_pairing();
+        break;
+    }
+}
+
 /* A press of primary released before CONFIG_VOICE_STICK_HOLD_MS: a click, which records nothing (ADR-028).
  * It wakes the device: note_activity() lit a dimmed screen on the press, and the cat's waking up says
- * so, as it does for the click that wakes the stick from deep sleep. Selecting an option waits for the
- * options list that secondary's click cycles; there is none yet, so a click on a lit screen does nothing. */
+ * so, as it does for the click that wakes the stick from deep sleep. With the options list open it picks
+ * the shown option; with no list there is nothing to pick. */
 static void handle_primary_click(void)
 {
     if (s_primary_woke_screen) {
         ESP_LOGI(TAG, "primary click: woke the screen");
         (void)sound_play(SOUND_WAKE);
+    } else if (s_options_open) {
+        select_option();
     } else {
         ESP_LOGI(TAG, "primary click: nothing to select");
     }
 }
 
 /* A click on the side button (VoiceStick ADR-030). Its press lit a resting screen (note_activity), and the
- * cat's waking up says so, as for primary's click. On a lit screen it will step through the options list. */
+ * cat's waking up says so, as for primary's click. On a lit screen it steps through the options list. */
 static void handle_secondary_click(void)
 {
-    if (local_capture_busy() || s_audio_stream.capturing || s_ota_updating) {
-        return; /* a recording is under way: the side button has nothing to say */
+    if (local_capture_busy() || s_audio_stream.capturing || s_ota_updating || s_pairing_open) {
+        return; /* a recording or an update is under way: the side button has nothing to say */
     }
     if (s_secondary_woke_screen) {
         ESP_LOGI(TAG, "secondary click: woke the screen");
         (void)sound_play(SOUND_WAKE);
         return;
     }
-    ESP_LOGI(TAG, "secondary click: no options yet");
+    step_option();
 }
 
 /* Returns true when the primary event belongs to the local trigger. */
@@ -889,6 +1060,10 @@ static bool handle_local_primary(bool down)
     s_primary_pending = false;
     if (!down || !local_trigger_armed()) {
         return false;
+    }
+    if (s_options_open) {
+        select_option(); /* toggle mode: a press cannot tell a pick from a recording, the open list wins */
+        return true;
     }
     start_local_capture();
     return true;
@@ -2424,6 +2599,7 @@ static void app_event_task(void *arg)
             render_display_state();
             break;
         case APP_EVENT_PAIRING_OPENED:
+            end_options();
             s_pairing_open = true;
             reset_runtime_state(false, NULL);
             note_activity();
@@ -2460,6 +2636,7 @@ static void app_event_task(void *arg)
             enter_deep_sleep(false);
             break;
         case APP_EVENT_OTA_BEGIN:
+            end_options();
             s_ota_updating = true;
             close_all_streams(true, "ota");
             stop_local_capture(true);
@@ -2499,6 +2676,13 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_WAKE_PRESS:
             handle_wake_press(event.button);
+            break;
+        case APP_EVENT_OPTIONS_TIMEOUT:
+            if (s_options_open) {
+                ESP_LOGI(TAG, "options: closed after the timeout");
+                end_options();
+                render_display_state();
+            }
             break;
         }
     }
@@ -2606,6 +2790,21 @@ static esp_err_t init_deep_sleep_timer(void)
         .name = "deep_sleep",
     };
     return esp_timer_create(&timer_args, &s_deep_sleep_timer);
+}
+
+static void options_timer_cb(void *arg)
+{
+    (void)arg;
+    queue_app_event(APP_EVENT_OPTIONS_TIMEOUT);
+}
+
+static esp_err_t init_options_timer(void)
+{
+    const esp_timer_create_args_t timer_args = {
+        .callback = options_timer_cb,
+        .name = "options",
+    };
+    return esp_timer_create(&timer_args, &s_options_timer);
 }
 
 static void battery_refresh_timer_cb(void *arg)
@@ -2734,6 +2933,7 @@ void app_main(void)
     ESP_ERROR_CHECK(init_inactivity_timer());
     ESP_ERROR_CHECK(init_handshake_timer());
     ESP_ERROR_CHECK(init_deep_sleep_timer());
+    ESP_ERROR_CHECK(init_options_timer());
     note_activity();
     voice_ble_set_connection_callback(ble_connection_cb);
     voice_ble_set_pairing_callback(ble_pairing_cb);

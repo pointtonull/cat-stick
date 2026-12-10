@@ -22,3 +22,16 @@ void ui_status_set_partial_text(const char *text);
 void ui_status_set_ota_progress(uint32_t written, uint32_t size);
 void ui_status_set_ota_rebooting(void);
 void ui_status_set_error(const char *message);
+
+/* One option of the side button's list (VoiceStick ADR-030): where it is in the list, the names of all of
+ * them, the current option's one word (a level, a percent), a line of detail and what the main button does. */
+typedef struct {
+    int index;
+    int count;
+    const char *const *names; /* count entries */
+    const char *big;
+    const char *detail;
+    const char *hint;
+} ui_status_option_t;
+
+void ui_status_set_option(const ui_status_option_t *option);
