@@ -6,9 +6,9 @@ nothing below that. Carlos picked them (VoiceStick ADR-023). Each was matched to
 cross-correlation against the 169 sounds `sound_prep.py` cut (correlation 1.000 for all); `start`-`end` is the
 position in the original file.
 
-**The licence of each recording is not checked yet.** Freesound sounds are CC0, CC-BY or CC-BY-NC, and the fork is
-public (ADR-014): check each page (`https://freesound.org/s/<id>/`) before this branch is pushed, and add the
-credit the licence asks for.
+**Licence:** the recordings were free to use (Carlos, 2026-12-10). The pages were not read here; each id below is
+`https://freesound.org/s/<id>/`, and the author and original file name are kept so a credit can be added if a page
+asks for one.
 
 | Clip | Event | Freesound id | Author | Original file | start-end (s) |
 |---|---|---|---|---|---|
