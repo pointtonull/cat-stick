@@ -343,6 +343,7 @@ static struct {
 /* The NimBLE host task owns pairing changes and bond storage. */
 static atomic_bool s_pairing_open;
 static bool s_has_owner;
+static volatile bool s_queued; /* a stored message waits: the advert says so (voice_ble_set_queued) */
 static ble_addr_t s_owner;
 static nvs_handle_t s_owner_store;
 static const char *OWNER_KEY = "owner";
@@ -1342,6 +1343,11 @@ static void start_advertising(void)
     fields.uuids128 = s_pairing_open ? &s_pairing_adv_uuid : &s_reconnect_adv_uuid;
     fields.num_uuids128 = 1;
     fields.uuids128_is_complete = !pairing_with_owner;
+    /* Company 0xFFFF (the Bluetooth SIG's "testing" id), then 1 when a stored message waits for the host and 0
+     * when none does (VoiceStick ADR-031). Flags 3 + UUID 18 + this 5 = 26 of the 31 advert bytes. */
+    uint8_t queued_data[3] = {0xFF, 0xFF, s_queued ? 1 : 0};
+    fields.mfg_data = queued_data;
+    fields.mfg_data_len = sizeof(queued_data);
 
     int rc = ble_gap_adv_set_fields(&fields);
     if (rc != 0) {
@@ -1382,6 +1388,20 @@ static void start_advertising(void)
 
     ESP_LOGI(TAG, "advertising as %s for %s", s_device_name,
              s_pairing_open ? "pairing" : "reconnection");
+}
+
+void voice_ble_set_queued(bool queued)
+{
+    if (s_queued == queued) {
+        return;
+    }
+    s_queued = queued;
+    ESP_LOGI(TAG, "advert says %s", queued ? "a message is queued" : "nothing is queued");
+    /* The advert on air carries the old value: start it again with the new one. A link in progress, or an
+     * advert not started yet, picks the value up when start_advertising runs. */
+    if (s_link_handle == BLE_HS_CONN_HANDLE_NONE && ble_gap_adv_active()) {
+        restart_advertising();
+    }
 }
 
 static void stop_advertising(void)

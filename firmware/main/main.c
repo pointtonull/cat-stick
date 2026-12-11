@@ -809,8 +809,20 @@ static void stop_local_capture(bool wait_for_exit)
     render_display_state();
 }
 
+/* The advert says whether a stored message waits (VoiceStick ADR-031), so the host can connect the moment the
+ * queue goes from 0 to 1 instead of at its next cooldown or the hourly wake. Call it after every change of the
+ * store's message count. */
+static void refresh_queued_flag(void)
+{
+    store_status_t st;
+    if (store_status(&st) == STORE_OK) {
+        voice_ble_set_queued(st.messages > 0);
+    }
+}
+
 static void handle_local_capture_done(const audio_pipeline_stats_t *stats)
 {
+    refresh_queued_flag(); /* the sink committed the message before this event */
     ESP_LOGI(TAG, "local capture done id=%u: packets=%" PRIu32 " bytes=%" PRIu32
              " duration=%" PRIu32 "ms peak=%" PRIu32 " dropped=%" PRIu32
              " errors read=%" PRIu32 " encode=%" PRIu32 " sink=%" PRIu32,
@@ -2032,6 +2044,9 @@ static void handle_rpc_store_delete(bool has_id, double id_num, const cJSON *par
         return;
     }
     const store_result_t r = store_delete(id, bytes, digest);
+    if (r == STORE_OK) {
+        refresh_queued_flag();
+    }
     store_status_t st;
     if (r == STORE_OK && store_status(&st) == STORE_OK) {
         cJSON *res = cJSON_CreateObject();
@@ -2962,6 +2977,8 @@ void app_main(void)
      * on and refuses local recordings. */
     if (store_init() != ESP_OK) {
         ui_status_set_error("Storage error");
+    } else {
+        refresh_queued_flag(); /* messages kept across a reboot or a deep sleep */
     }
     ESP_LOGI(TAG, "after store init: main stack free=%u, internal heap free=%u largest=%u",
              (unsigned)uxTaskGetStackHighWaterMark(NULL),

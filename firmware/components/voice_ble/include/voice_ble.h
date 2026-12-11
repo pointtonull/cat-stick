@@ -61,6 +61,11 @@ const char *voice_ble_device_id(void);
 const char *voice_ble_device_name(void);
 const char *voice_ble_device_uuid(void);
 
+/* Whether a stored message waits for the host (VoiceStick ADR-031). The advert carries it as manufacturer data
+ * (company 0xFFFF, one byte: 1 queued, 0 none), so a host that keeps scanning knows to connect at once. Starts
+ * the advert on air again when the value changes. */
+void voice_ble_set_queued(bool queued);
+
 bool voice_ble_is_connected(void);
 bool voice_ble_has_active_link(void);
 bool voice_ble_control_ready(void);
