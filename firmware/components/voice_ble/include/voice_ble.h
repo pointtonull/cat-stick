@@ -110,11 +110,14 @@ void voice_ble_set_slave_latency(unsigned latency);
 #define VOICE_BLE_NORMAL_LINK_WIDE 2
 unsigned voice_ble_normal_link(void);
 void voice_ble_set_normal_link(unsigned mode);
-/* What the stick asks for while a store.read runs (test knob, RAM until reboot, VoiceStick ADR-031), in 1.25 ms
- * units: 0 the build's own 12-24 (15-30 ms), 1 12-12 (15 ms), 2 12-18 (15-22.5 ms), 3 6-12 (7.5-15 ms). The Mac
- * picks the top of the range, so 1 and 3 show whether it honours a range that breaks Apple's "max >= min + 15 ms"
+/* What the stick asks for while a store.read runs (RAM until reboot, VoiceStick ADR-031), in 1.25 ms units: 0 the
+ * original 12-24 (15-30 ms), 1 12-12 (15 ms), 2 12-18 (15-22.5 ms), 3 6-12 (7.5-15 ms), 4 (the default) as 3, except
+ * that a link no request has touched yet, and that already runs at 15 ms or faster (the Mac starts every link at
+ * 10 ms), is left as it is. The Mac picks the top of a range and honours one that breaks Apple's "max >= min + 15 ms"
  * rule. A change applies from the next fast request. */
-#define VOICE_BLE_FAST_LINK_MAX 3
+#define VOICE_BLE_FAST_LINK_KEEP 4
+#define VOICE_BLE_FAST_LINK_MAX 4
+#define VOICE_BLE_FAST_LINK_DEFAULT VOICE_BLE_FAST_LINK_KEEP
 unsigned voice_ble_fast_link(void);
 void voice_ble_set_fast_link(unsigned mode);
 /* Link journal (ADR-031): `voice_ble_journal_note` adds an event of the current link (tag letters in voice_ble.c, plus

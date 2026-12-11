@@ -1274,7 +1274,7 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
 /* Test knobs, RAM only until reboot (VoiceStick ADR-020): `latency` (0-30) is the slave latency of the normal link
  * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off, `modem_sleep` the
  * controller's sleep between radio events, `normal_link` (0-2) what the stick asks for 3 s after a link comes up:
- * 0 the build's Kconfig range, 1 nothing, 2 30-45 ms; `fast_link` (0-3) the range asked for while a store.read runs
+ * 0 the build's Kconfig range, 1 nothing, 2 30-45 ms; `fast_link` (0-4) the range asked for while a store.read runs
  * (voice_ble.h, VoiceStick ADR-031). No params reads them. */
 static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
 {
@@ -1291,7 +1291,7 @@ static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params
         (fast_item && (!json_exact_uint(fast_item, &fast_link) || fast_link > VOICE_BLE_FAST_LINK_MAX)) ||
         (sleep_item && !cJSON_IsBool(sleep_item)) || (modem_item && !cJSON_IsBool(modem_item))) {
         send_rpc_error(has_id, id_num, "invalid_params",
-                       "latency is an integer 0-30, normal_link 0-2, fast_link 0-3, light_sleep and modem_sleep "
+                       "latency is an integer 0-30, normal_link 0-2, fast_link 0-4, light_sleep and modem_sleep "
                        "are booleans");
         return;
     }

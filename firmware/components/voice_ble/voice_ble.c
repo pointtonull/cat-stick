@@ -95,7 +95,8 @@ static void record_tx_activity(void)
  * over the oldest, read back by `debug.set` because a stick on battery has no serial log. It starts again at each new
  * link and keeps the last one after a drop. Tags: C connect (handle), U connection updated (interval, latency,
  * timeout; u when its status is not 0), F or N request sent for the fast or the normal link (min, max, latency),
- * f or n the same deferred behind one in flight, A the request answered (status), L data length (max tx octets,
+ * f or n the same deferred behind one in flight, K a fast request skipped because the link already ran fast
+ * (interval, latency, timeout), A the request answered (status), L data length (max tx octets,
  * max rx octets, max tx time), P PHY (tx, rx, status), X disconnect (reason), S and E the app's store.read start and
  * end (VoiceStick main.c). */
 #define JOURNAL_LEN 16
@@ -385,7 +386,7 @@ static atomic_bool s_modem_sleep = true;
 static atomic_uint s_normal_link = VOICE_BLE_NORMAL_LINK_DEFAULT;
 static bool s_normal_link_skip_logged;
 /* Test knob (ADR-031): the range of the fast request, see voice_ble.h. */
-static atomic_uint s_fast_link;
+static atomic_uint s_fast_link = VOICE_BLE_FAST_LINK_DEFAULT;
 
 /* Control TX serialization and sequence tracking. */
 static SemaphoreHandle_t s_control_tx_lock;
@@ -2131,9 +2132,23 @@ esp_err_t voice_ble_request_fast_interval(void)
         params.itvl_max = 12;
     } else if (mode == 2) {
         params.itvl_max = 18;
-    } else if (mode == 3) {
+    } else if (mode >= 3) {
         params.itvl_min = 6;
         params.itvl_max = 12;
+    }
+    if (mode == VOICE_BLE_FAST_LINK_KEEP && s_connected && !s_pairing_open && s_itvl_target == CONN_ITVL_NONE &&
+        s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        /* No request has been made on this link yet, so it still runs on the Mac's own first parameters (10 ms in
+         * every one of 10 probed links, ADR-031). Any range this stick can ask for makes that slower (the Mac takes
+         * the top of it), so a link that is already fast is left alone. */
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(s_conn_handle, &desc) == 0 && desc.conn_latency == 0 && desc.conn_itvl <= params.itvl_max) {
+            s_itvl_target = CONN_ITVL_FAST;
+            voice_ble_journal_note('K', desc.conn_itvl, desc.conn_latency, desc.supervision_timeout);
+            ESP_LOGI(TAG, "fast conn interval kept: link already at %u units latency=%u", desc.conn_itvl,
+                     desc.conn_latency);
+            return ESP_OK;
+        }
     }
     return request_conn_params(CONN_ITVL_FAST, &params, mode == 0 ? "fast (fast_link=0)" : "fast (fast_link>0)");
 }
