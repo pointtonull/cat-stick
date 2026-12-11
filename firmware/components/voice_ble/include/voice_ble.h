@@ -110,6 +110,26 @@ void voice_ble_set_slave_latency(unsigned latency);
 #define VOICE_BLE_NORMAL_LINK_WIDE 2
 unsigned voice_ble_normal_link(void);
 void voice_ble_set_normal_link(unsigned mode);
+/* What the stick asks for while a store.read runs (test knob, RAM until reboot, VoiceStick ADR-031), in 1.25 ms
+ * units: 0 the build's own 12-24 (15-30 ms), 1 12-12 (15 ms), 2 12-18 (15-22.5 ms), 3 6-12 (7.5-15 ms). The Mac
+ * picks the top of the range, so 1 and 3 show whether it honours a range that breaks Apple's "max >= min + 15 ms"
+ * rule. A change applies from the next fast request. */
+#define VOICE_BLE_FAST_LINK_MAX 3
+unsigned voice_ble_fast_link(void);
+void voice_ble_set_fast_link(unsigned mode);
+/* Link journal (ADR-031): `voice_ble_journal_note` adds an event of the current link (tag letters in voice_ble.c, plus
+ * the app's S and E for a store.read's start and end), `voice_ble_journal_format` prints the last 16 as
+ * "<ms after link-up><tag><a>,<b>,<c>;...", and `voice_ble_link_info` reads what the link runs at now (interval and
+ * timeout in 1.25 ms and 10 ms units, PHY 1 = 1M, 2 = 2M, 3 = coded, 0xFF unknown). */
+typedef struct {
+    bool connected;
+    uint16_t itvl, latency, timeout, mtu;
+    uint8_t tx_phy, rx_phy;
+    uint32_t up_ms;
+} voice_ble_link_info_t;
+void voice_ble_journal_note(char tag, uint16_t a, uint16_t b, uint16_t c);
+void voice_ble_journal_format(char *out, size_t size);
+void voice_ble_link_info(voice_ble_link_info_t *info);
 /* The controller's modem sleep between radio events: on at boot; a change is kept in RAM until reboot (ADR-020). */
 bool voice_ble_modem_sleep(void);
 esp_err_t voice_ble_set_modem_sleep(bool enable);

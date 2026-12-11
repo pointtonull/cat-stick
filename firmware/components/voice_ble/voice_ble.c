@@ -91,6 +91,67 @@ static void record_tx_activity(void)
     atomic_fetch_add(&s_link_tx_notifies, 1);
 }
 
+/* Link journal (VoiceStick ADR-031): what the link's parameters did since it came up, one entry per event, the newest
+ * over the oldest, read back by `debug.set` because a stick on battery has no serial log. It starts again at each new
+ * link and keeps the last one after a drop. Tags: C connect (handle), U connection updated (interval, latency,
+ * timeout; u when its status is not 0), F or N request sent for the fast or the normal link (min, max, latency),
+ * f or n the same deferred behind one in flight, A the request answered (status), L data length (max tx octets,
+ * max rx octets, max tx time), P PHY (tx, rx, status), X disconnect (reason), S and E the app's store.read start and
+ * end (VoiceStick main.c). */
+#define JOURNAL_LEN 16
+typedef struct {
+    uint32_t ms;
+    char tag;
+    uint16_t a, b, c;
+} journal_entry_t;
+static journal_entry_t s_journal[JOURNAL_LEN];
+static unsigned s_journal_n;
+static portMUX_TYPE s_journal_lock = portMUX_INITIALIZER_UNLOCKED;
+
+void voice_ble_journal_note(char tag, uint16_t a, uint16_t b, uint16_t c)
+{
+    const uint32_t ms = now_ms() - s_link_up_ms;
+    portENTER_CRITICAL(&s_journal_lock);
+    s_journal[s_journal_n % JOURNAL_LEN] = (journal_entry_t){ms, tag, a, b, c};
+    s_journal_n++;
+    portEXIT_CRITICAL(&s_journal_lock);
+}
+
+void voice_ble_journal_format(char *out, size_t size)
+{
+    journal_entry_t copy[JOURNAL_LEN];
+    portENTER_CRITICAL(&s_journal_lock);
+    memcpy(copy, s_journal, sizeof(copy));
+    const unsigned total = s_journal_n;
+    portEXIT_CRITICAL(&s_journal_lock);
+    size_t len = 0;
+    out[0] = '\0';
+    for (unsigned i = total > JOURNAL_LEN ? total - JOURNAL_LEN : 0; i < total && len + 1 < size; i++) {
+        const journal_entry_t *e = &copy[i % JOURNAL_LEN];
+        const int n = snprintf(out + len, size - len, "%" PRIu32 "%c%u,%u,%u;", e->ms, e->tag, e->a, e->b, e->c);
+        if (n < 0 || (size_t)n >= size - len) {
+            break;
+        }
+        len += (size_t)n;
+    }
+}
+
+void voice_ble_link_info(voice_ble_link_info_t *info)
+{
+    *info = (voice_ble_link_info_t){.tx_phy = 0xFF, .rx_phy = 0xFF};
+    struct ble_gap_conn_desc desc;
+    if (!s_connected || ble_gap_conn_find(s_conn_handle, &desc) != 0) {
+        return;
+    }
+    info->connected = true;
+    info->itvl = desc.conn_itvl;
+    info->latency = desc.conn_latency;
+    info->timeout = desc.supervision_timeout;
+    info->mtu = ble_att_mtu(s_conn_handle);
+    info->up_ms = now_ms() - s_link_up_ms;
+    (void)ble_gap_read_le_phy(s_conn_handle, &info->tx_phy, &info->rx_phy);
+}
+
 /* HCI tap (VoiceStick ADR-020): what crosses the VHCI boundary between the controller and the NimBLE host, so a stalled
  * link shows whether the Mac's last write came up from the controller, whether the host got it, and whether the
  * controller still completed the stick's packets. The VHCI callback runs on the controller's task and the ACL send on
@@ -323,6 +384,8 @@ static atomic_bool s_modem_sleep = true;
  * keeps the Mac's first parameters), 2 a 30-45 ms request, so the update still happens but with another interval. */
 static atomic_uint s_normal_link = VOICE_BLE_NORMAL_LINK_DEFAULT;
 static bool s_normal_link_skip_logged;
+/* Test knob (ADR-031): the range of the fast request, see voice_ble.h. */
+static atomic_uint s_fast_link;
 
 /* Control TX serialization and sequence tracking. */
 static SemaphoreHandle_t s_control_tx_lock;
@@ -1136,6 +1199,7 @@ static void on_link_encrypted(uint16_t conn_handle, int status)
     ESP_LOGI(TAG, "authorized connection handle=%u", conn_handle);
     int dle_rc = ble_gap_set_data_len(conn_handle, BLE_HCI_SUGG_DEF_DATALEN_TX_OCTETS_MAX,
                                      BLE_HCI_SUGG_DEF_DATALEN_TX_TIME_MAX);
+    voice_ble_journal_note('D', (uint16_t)dle_rc, 0, 0); /* the data length request's own result: 0 asked */
     if (dle_rc != 0) {
         ESP_LOGD(TAG, "data length update request failed rc=%d", dle_rc);
     }
@@ -1201,6 +1265,10 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 
         s_link_handle = event->connect.conn_handle;
         s_link_up_ms = now_ms();
+        portENTER_CRITICAL(&s_journal_lock);
+        s_journal_n = 0;
+        portEXIT_CRITICAL(&s_journal_lock);
+        voice_ble_journal_note('C', event->connect.conn_handle, 0, 0);
         s_link_rx_writes = 0;
         s_link_last_rx_ms = s_link_up_ms;
         atomic_store(&s_link_tx_notifies, 0);
@@ -1242,6 +1310,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         }
         ble_npl_callout_stop(&s_link_security);
         const bool was_connected = s_connected;
+        voice_ble_journal_note('X', (uint16_t)event->disconnect.reason, 0, 0);
         ESP_LOGI(TAG, "disconnected reason=%d", event->disconnect.reason);
         const uint32_t down_ms = now_ms();
         ESP_LOGI(TAG, "link summary: up %" PRIu32 " ms, %" PRIu32 " writes in (last %" PRIu32 " ms ago), %" PRIu32
@@ -1309,6 +1378,8 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONN_UPDATE: {
         struct ble_gap_conn_desc desc;
         int find_rc = ble_gap_conn_find(event->conn_update.conn_handle, &desc);
+        voice_ble_journal_note(event->conn_update.status == 0 ? 'U' : 'u', find_rc == 0 ? desc.conn_itvl : 0,
+                               find_rc == 0 ? desc.conn_latency : 0, find_rc == 0 ? desc.supervision_timeout : 0);
         if (find_rc == 0) {
             ESP_LOGI(TAG, "conn updated: status=%d interval=%u latency=%u timeout=%u mbufs free=%d",
                      event->conn_update.status,
@@ -1322,6 +1393,16 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_MTU:
         ESP_LOGD(TAG, "mtu=%u", event->mtu.value);
+        return 0;
+
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        voice_ble_journal_note('L', event->data_len_chg.max_tx_octets, event->data_len_chg.max_rx_octets,
+                               event->data_len_chg.max_tx_time);
+        return 0;
+
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        voice_ble_journal_note('P', event->phy_updated.tx_phy, event->phy_updated.rx_phy,
+                               (uint16_t)event->phy_updated.status);
         return 0;
 
     default:
@@ -1987,6 +2068,7 @@ static void conn_params_response_cb(uint16_t conn_handle, int status, void *arg)
         return;
     }
     s_itvl_update_in_flight = false;
+    voice_ble_journal_note('A', (uint16_t)status, 0, 0);
     if (status != 0) {
         ESP_LOGW(TAG, "conn params request not accepted status=%d", status);
     } else {
@@ -2015,11 +2097,14 @@ static esp_err_t request_conn_params(conn_itvl_target_t target,
         return ESP_OK;
     }
     s_itvl_target = target;
+    const char tag = target == CONN_ITVL_FAST ? 'F' : 'N';
     if (s_itvl_update_in_flight) {
         s_itvl_update_pending = true;
+        voice_ble_journal_note(tag + ('a' - 'A'), params->itvl_min, params->itvl_max, params->slave_latency);
         ESP_LOGD(TAG, "%s interval deferred (update in progress)", label);
         return ESP_OK;
     }
+    voice_ble_journal_note(tag, params->itvl_min, params->itvl_max, params->slave_latency);
     int rc = ble_l2cap_sig_update(s_conn_handle, params, conn_params_response_cb, NULL);
     if (rc != 0) {
         s_itvl_target = CONN_ITVL_NONE;
@@ -2041,7 +2126,26 @@ esp_err_t voice_ble_request_fast_interval(void)
         .slave_latency = 0,
         .timeout_multiplier = 400,  /* 4 s */
     };
-    return request_conn_params(CONN_ITVL_FAST, &params, "fast");
+    const unsigned mode = atomic_load(&s_fast_link);
+    if (mode == 1) {
+        params.itvl_max = 12;
+    } else if (mode == 2) {
+        params.itvl_max = 18;
+    } else if (mode == 3) {
+        params.itvl_min = 6;
+        params.itvl_max = 12;
+    }
+    return request_conn_params(CONN_ITVL_FAST, &params, mode == 0 ? "fast (fast_link=0)" : "fast (fast_link>0)");
+}
+
+unsigned voice_ble_fast_link(void)
+{
+    return atomic_load(&s_fast_link);
+}
+
+void voice_ble_set_fast_link(unsigned mode)
+{
+    atomic_store(&s_fast_link, mode);
 }
 
 void voice_ble_check_fast_interval(void)

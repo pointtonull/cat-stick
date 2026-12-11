@@ -569,6 +569,7 @@ static void end_store_read(bool emit_closed, const char *reason)
     s_store_read.fd = -1;
     s_store_read.active = false;
     s_store_read.pending = false;
+    voice_ble_journal_note('E', (uint16_t)s_store_read.frames, reason ? 1 : 0, 0);
     if (emit_closed && reason) {
         emit_stream_closed(sid, reason);
     }
@@ -1273,24 +1274,32 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
 /* Test knobs, RAM only until reboot (VoiceStick ADR-020): `latency` (0-30) is the slave latency of the normal link
  * from its next normal-interval request on, `light_sleep` turns automatic light sleep on or off, `modem_sleep` the
  * controller's sleep between radio events, `normal_link` (0-2) what the stick asks for 3 s after a link comes up:
- * 0 the build's Kconfig range, 1 nothing, 2 30-45 ms. No params reads them. */
+ * 0 the build's Kconfig range, 1 nothing, 2 30-45 ms; `fast_link` (0-3) the range asked for while a store.read runs
+ * (voice_ble.h, VoiceStick ADR-031). No params reads them. */
 static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params)
 {
     const cJSON *latency_item = params ? cJSON_GetObjectItemCaseSensitive(params, "latency") : NULL;
     const cJSON *sleep_item = params ? cJSON_GetObjectItemCaseSensitive(params, "light_sleep") : NULL;
     const cJSON *modem_item = params ? cJSON_GetObjectItemCaseSensitive(params, "modem_sleep") : NULL;
     const cJSON *link_item = params ? cJSON_GetObjectItemCaseSensitive(params, "normal_link") : NULL;
+    const cJSON *fast_item = params ? cJSON_GetObjectItemCaseSensitive(params, "fast_link") : NULL;
     uint64_t latency = 0;
     uint64_t normal_link = 0;
+    uint64_t fast_link = 0;
     if ((latency_item && (!json_exact_uint(latency_item, &latency) || latency > 30)) ||
         (link_item && (!json_exact_uint(link_item, &normal_link) || normal_link > VOICE_BLE_NORMAL_LINK_WIDE)) ||
+        (fast_item && (!json_exact_uint(fast_item, &fast_link) || fast_link > VOICE_BLE_FAST_LINK_MAX)) ||
         (sleep_item && !cJSON_IsBool(sleep_item)) || (modem_item && !cJSON_IsBool(modem_item))) {
         send_rpc_error(has_id, id_num, "invalid_params",
-                       "latency is an integer 0-30, normal_link 0-2, light_sleep and modem_sleep are booleans");
+                       "latency is an integer 0-30, normal_link 0-2, fast_link 0-3, light_sleep and modem_sleep "
+                       "are booleans");
         return;
     }
     if (link_item) {
         voice_ble_set_normal_link((unsigned)normal_link);
+    }
+    if (fast_item) {
+        voice_ble_set_fast_link((unsigned)fast_link);
     }
     if (modem_item) {
         const esp_err_t err = voice_ble_set_modem_sleep(cJSON_IsTrue(modem_item));
@@ -1315,9 +1324,10 @@ static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params
     if (latency_item) {
         voice_ble_set_slave_latency((unsigned)latency);
     }
-    if (sleep_item || latency_item || modem_item || link_item) {
-        ESP_LOGI(TAG, "debug.set latency=%u light_sleep=%d modem_sleep=%d normal_link=%u", voice_ble_slave_latency(),
-                 s_light_sleep, voice_ble_modem_sleep(), voice_ble_normal_link());
+    if (sleep_item || latency_item || modem_item || link_item || fast_item) {
+        ESP_LOGI(TAG, "debug.set latency=%u light_sleep=%d modem_sleep=%d normal_link=%u fast_link=%u",
+                 voice_ble_slave_latency(), s_light_sleep, voice_ble_modem_sleep(), voice_ble_normal_link(),
+                 voice_ble_fast_link());
     }
     cJSON *res = cJSON_CreateObject();
     cJSON_AddNumberToObject(res, "latency", voice_ble_slave_latency());
@@ -1325,6 +1335,20 @@ static void handle_rpc_debug_set(bool has_id, double id_num, const cJSON *params
     cJSON_AddBoolToObject(res, "light_sleep", s_light_sleep);
     cJSON_AddBoolToObject(res, "modem_sleep", voice_ble_modem_sleep());
     cJSON_AddNumberToObject(res, "normal_link", voice_ble_normal_link());
+    cJSON_AddNumberToObject(res, "fast_link", voice_ble_fast_link());
+    voice_ble_link_info_t link;
+    voice_ble_link_info(&link);
+    cJSON *link_json = cJSON_AddObjectToObject(res, "link");
+    cJSON_AddNumberToObject(link_json, "itvl", link.itvl);  /* 1.25 ms units */
+    cJSON_AddNumberToObject(link_json, "latency", link.latency);
+    cJSON_AddNumberToObject(link_json, "timeout", link.timeout);  /* 10 ms units */
+    cJSON_AddNumberToObject(link_json, "mtu", link.mtu);
+    cJSON_AddNumberToObject(link_json, "tx_phy", link.tx_phy);
+    cJSON_AddNumberToObject(link_json, "rx_phy", link.rx_phy);
+    cJSON_AddNumberToObject(link_json, "up_ms", link.up_ms);
+    char journal[400];
+    voice_ble_journal_format(journal, sizeof(journal));
+    cJSON_AddStringToObject(res, "journal", journal);
     send_rpc_result(has_id, id_num, res);
 }
 
@@ -1988,6 +2012,7 @@ static void handle_rpc_store_read(bool has_id, double id_num, const cJSON *param
     s_store_read.started_us = esp_timer_get_time();
     s_store_read.stream_id = alloc_stream_id();
     s_store_read.active = true;
+    voice_ble_journal_note('S', (uint16_t)s_store_read.offset, (uint16_t)(s_store_read.size / 1024), 0);
     ESP_LOGI(TAG, "store.read %08" PRIu32 " stream=%u from %" PRIu32 " of %" PRIu32 " bytes", id,
              s_store_read.stream_id, s_store_read.offset, s_store_read.size);
     /* The first read of a sync announces it; the purr then runs until the last one ends (ADR-023). */
