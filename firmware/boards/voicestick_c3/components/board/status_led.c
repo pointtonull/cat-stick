@@ -256,9 +256,16 @@ void ui_status_set_device_name(const char *device_name)
     (void)device_name;
 }
 
-void ui_status_set_advertising(void)
+void ui_status_set_advertising(bool paired, const char *hint)
 {
+    (void)paired;
+    (void)hint;
     set_scene(SCENE_ADVERTISING);
+}
+
+void ui_status_set_link(bool linked)
+{
+    (void)linked;
 }
 
 void ui_status_set_pairing(const char *device_name)

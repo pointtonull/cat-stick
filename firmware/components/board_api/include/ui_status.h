@@ -8,7 +8,11 @@ esp_err_t ui_status_init(void);
 esp_err_t ui_status_set_brightness(uint8_t brightness);
 void ui_status_prepare_deep_sleep(void);
 void ui_status_set_device_name(const char *device_name);
-void ui_status_set_advertising(void);
+/* No host is linked. `paired`: a host owns the stick, so it is ready (the ready cat); else the pairing cat. `hint`
+ * is what a press does. The scenes carry no title (VoiceStick ADR-032). */
+void ui_status_set_advertising(bool paired, const char *hint);
+/* The host link, which the status bar's dot shows (blue: none, green: linked, red: an error scene). */
+void ui_status_set_link(bool linked);
 void ui_status_set_pairing(const char *device_name);
 void ui_status_flash_connected(void);
 void ui_status_set_idle_hint(const char *hint);

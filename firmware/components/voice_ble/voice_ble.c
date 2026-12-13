@@ -1687,6 +1687,11 @@ bool voice_ble_is_connected(void)
     return s_connected;
 }
 
+bool voice_ble_has_owner(void)
+{
+    return s_has_owner;
+}
+
 bool voice_ble_has_active_link(void)
 {
     return s_link_handle != BLE_HS_CONN_HANDLE_NONE;

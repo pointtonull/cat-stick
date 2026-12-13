@@ -79,12 +79,14 @@ static lv_obj_t *s_option_dots[UI_OPTION_DOTS_MAX];
 static bool s_option_view;
 static ui_status_icons_t s_icons;
 static ui_status_icon_scene_t s_scene = UI_STATUS_ICON_BOOT;
-static char s_status_text[UI_STATUS_TEXT_MAX] = "Booting";
+/* The scenes carry no title: the cat, its badge and the hint say it (VoiceStick ADR-032). */
+static char s_status_text[UI_STATUS_TEXT_MAX] = "";
 static char s_hint_text[UI_HINT_TEXT_MAX] = "Starting up";
 static char s_idle_hint_text[UI_HINT_TEXT_MAX] = "Hold to Talk";
 static char s_device_name[16] = "BLE";
 static bool s_dimmed;
 static bool s_compact;
+static bool s_linked; /* a host is linked: the status bar's dot is green, else blue */
 
 static bool notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io,
                                     esp_lcd_panel_io_event_data_t *edata,
@@ -200,6 +202,17 @@ static const lv_font_t *hint_font_for(ui_status_icon_scene_t scene, const char *
     return &lv_font_montserrat_14;
 }
 
+/* The status bar's dot is the link's sign, so the scenes need no badge for it (ADR-019): red on the error scene,
+ * green while a host is linked, blue otherwise (the ready cat with no Mac, the pairing cat, a resting screen). */
+static void apply_ble_dot_locked(ui_status_icon_scene_t scene)
+{
+    lv_obj_set_style_bg_color(s_ble_dot,
+                              scene == UI_STATUS_ICON_ERROR ? lv_color_hex(0xf97373) :
+                              s_linked ? lv_color_hex(0x55c98a) :
+                              lv_color_hex(0x8fb8ff),
+                              0);
+}
+
 /* Back from the options view: hide its extra objects and put the status label where the scenes have it. */
 static void leave_option_view_locked(void)
 {
@@ -243,20 +256,15 @@ static void render_scene_locked(ui_status_icon_scene_t scene, const char *status
         lv_obj_align(s_hint_label, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 
-    const bool pairing = scene == UI_STATUS_ICON_PAIRING || scene == UI_STATUS_ICON_BOOT;
-    const bool error = scene == UI_STATUS_ICON_ERROR;
     lv_color_t bg = lv_color_hex(UI_COLOR_BG);
     lv_color_t text = lv_color_hex(UI_COLOR_TEXT);
     lv_color_t muted = lv_color_hex(UI_COLOR_MUTED);
     lv_color_t hint_color = lv_color_hex(UI_COLOR_HINT);
-    lv_color_t ble = error ? lv_color_hex(0xf97373) :
-                     pairing ? lv_color_hex(0x8fb8ff) :
-                     lv_color_hex(0x55c98a);
 
     lv_obj_set_style_bg_color(s_screen, bg, 0);
     lv_obj_set_style_text_color(s_screen, text, 0);
     lv_obj_set_style_text_color(s_top_label, muted, 0);
-    lv_obj_set_style_bg_color(s_ble_dot, ble, 0);
+    apply_ble_dot_locked(scene);
     lv_obj_set_style_text_color(s_status_label, text, 0);
     lv_obj_set_style_text_color(s_hint_label, hint_color, 0);
     lv_obj_set_style_text_color(s_battery_label, muted, 0);
@@ -269,7 +277,7 @@ static void render_scene_locked(ui_status_icon_scene_t scene, const char *status
 static void render_current_locked(void)
 {
     if (s_dimmed) {
-        render_scene_locked(UI_STATUS_ICON_RESTING, "Resting", "");
+        render_scene_locked(UI_STATUS_ICON_RESTING, "", "");
     } else {
         render_scene_locked(s_scene, s_status_text, s_hint_text);
     }
@@ -297,7 +305,7 @@ static void create_status_ui(int width)
     ui_status_icons_create(&s_icons, s_screen, s_compact);
 
     s_status_label = lv_label_create(s_screen);
-    lv_label_set_text(s_status_label, "Booting");
+    lv_label_set_text(s_status_label, "");
     lv_obj_set_style_text_font(s_status_label,
                                s_compact ? &lv_font_montserrat_14 : &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_status_label, lv_color_hex(UI_COLOR_TEXT), 0);
@@ -499,17 +507,31 @@ void ui_status_set_device_name(const char *device_name)
     _lock_release(&s_lvgl_lock);
 }
 
-void ui_status_set_advertising(void)
+/* No host linked, which is most of the stick's day. A paired stick is ready, with the same cat as when it is linked
+ * (the dot says there is no Mac); one nobody owns shows the pairing cat (VoiceStick ADR-032). */
+void ui_status_set_advertising(bool paired, const char *hint)
 {
-    ESP_LOGD(TAG, "advertising");
-    set_scene(UI_STATUS_ICON_PAIRING, "Disconnected", "Press main to pair");
+    ESP_LOGD(TAG, "advertising, %s", paired ? "paired" : "not paired");
+    set_scene(paired ? UI_STATUS_ICON_IDLE : UI_STATUS_ICON_PAIRING, "", hint);
+}
+
+void ui_status_set_link(bool linked)
+{
+    _lock_acquire(&s_lvgl_lock);
+    s_linked = linked;
+    if (s_ready) {
+        apply_ble_dot_locked(s_dimmed ? UI_STATUS_ICON_RESTING : s_scene);
+    }
+    _lock_release(&s_lvgl_lock);
 }
 
 void ui_status_set_pairing(const char *device_name)
 {
     ESP_LOGD(TAG, "pairing %s", device_name ? device_name : "");
     ui_status_set_device_name(device_name);
-    set_scene(UI_STATUS_ICON_PAIRING, "Pairing", device_name ? device_name : "VS-0000");
+    char hint[UI_HINT_TEXT_MAX];
+    snprintf(hint, sizeof(hint), "Pairing as %s", device_name ? device_name : "VS-0000");
+    set_scene(UI_STATUS_ICON_PAIRING, "", hint);
 }
 
 bool board_has_display(void)
@@ -536,7 +558,7 @@ void ui_status_set_idle_hint(const char *hint)
 void ui_status_set_idle(void)
 {
     ESP_LOGD(TAG, "idle");
-    set_scene(UI_STATUS_ICON_IDLE, "Ready", s_idle_hint_text);
+    set_scene(UI_STATUS_ICON_IDLE, "", s_idle_hint_text);
 }
 
 void ui_status_set_idle_dimmed(bool dimmed)
@@ -557,7 +579,7 @@ void ui_status_set_recording(uint32_t session_id)
 
     _lock_acquire(&s_lvgl_lock);
     s_scene = UI_STATUS_ICON_RECORDING;
-    strlcpy(s_status_text, "Listening", sizeof(s_status_text));
+    s_status_text[0] = '\0';
     strlcpy(s_hint_text, "Speak now", sizeof(s_hint_text));
     render_current_locked();
     _lock_release(&s_lvgl_lock);
@@ -603,7 +625,7 @@ void ui_status_set_output(uint32_t rgb, uint32_t period_ms, bool low_battery_hin
 void ui_status_set_partial_text(const char *text)
 {
     ESP_LOGD(TAG, "partial: %s", text ? text : "");
-    set_scene(UI_STATUS_ICON_TRANSCRIBING, "Thinking", text ? text : "");
+    set_scene(UI_STATUS_ICON_TRANSCRIBING, "", text ? text : "");
 }
 
 void ui_status_set_ota_progress(uint32_t written, uint32_t size)
@@ -613,13 +635,13 @@ void ui_status_set_ota_progress(uint32_t written, uint32_t size)
     if (size > 0) {
         percent = MIN(100, (written * 100) / size);
     }
-    snprintf(hint, sizeof(hint), "%" PRIu32 "%%", percent);
-    set_scene(UI_STATUS_ICON_TRANSCRIBING, "Updating", hint);
+    snprintf(hint, sizeof(hint), "Updating %" PRIu32 "%%", percent);
+    set_scene(UI_STATUS_ICON_TRANSCRIBING, "", hint);
 }
 
 void ui_status_set_ota_rebooting(void)
 {
-    set_scene(UI_STATUS_ICON_TRANSCRIBING, "Rebooting", "Firmware updated");
+    set_scene(UI_STATUS_ICON_TRANSCRIBING, "", "Firmware updated, rebooting");
 }
 
 void ui_status_set_error(const char *message)

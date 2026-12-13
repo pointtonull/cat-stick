@@ -67,6 +67,8 @@ const char *voice_ble_device_uuid(void);
 void voice_ble_set_queued(bool queued);
 
 bool voice_ble_is_connected(void);
+/* A host owns this stick (it paired, and the pairing is kept): the screen says what to do with no link by it. */
+bool voice_ble_has_owner(void);
 bool voice_ble_has_active_link(void);
 bool voice_ble_control_ready(void);
 unsigned voice_ble_stream_unsubscriptions(void);

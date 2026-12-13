@@ -480,6 +480,32 @@ static void note_activity(void)
     update_ble_link_speed();
 }
 
+static bool local_trigger_armed(void);
+
+/* What a main press does while the stick records for itself, as the screen's hint; NULL with the trigger off. */
+static const char *local_record_hint(void)
+{
+    switch (s_settings.local_trigger) {
+    case LOCAL_TRIGGER_HOLD:
+        return "Hold main to record";
+    case LOCAL_TRIGGER_TOGGLE:
+        return "Press main to record";
+    default:
+        return NULL;
+    }
+}
+
+/* The screen with no host linked, most of the stick's day: what a press does with no link (VoiceStick ADR-032).
+ * With the local trigger on, a paired stick is ready and says how to record, and one nobody owns says how to
+ * pair (a 3 s side hold; the options list has it too). With it off, a main press opens the pairing window. */
+static void show_unlinked_screen(void)
+{
+    const char *record = local_record_hint();
+    const bool paired = voice_ble_has_owner();
+    ui_status_set_advertising(record && paired,
+                              !record ? "Press main to pair" : !paired ? "Hold side to pair" : record);
+}
+
 static void render_display_state(void)
 {
     if (s_ota_updating || s_pairing_open) {
@@ -495,7 +521,7 @@ static void render_display_state(void)
         return;
     }
     if (!voice_ble_is_connected()) {
-        ui_status_set_advertising();
+        show_unlinked_screen();
         return;
     }
     if (s_audio_stream.capturing && s_audio_stream.local_display_feedback && s_display_scene != DISPLAY_DIRECT) {
@@ -503,10 +529,14 @@ static void render_display_state(void)
         return;
     }
     switch (s_display_scene) {
-    case DISPLAY_SCENE_IDLE:
-        ui_status_set_idle_hint(s_display_text);
+    case DISPLAY_SCENE_IDLE: {
+        /* The host's own line, else what a main press does when the stick records for itself: the ready screen
+         * with a Mac linked differs from the one with none by the dot alone (ADR-032). */
+        const char *record = local_trigger_armed() ? local_record_hint() : NULL;
+        ui_status_set_idle_hint(s_display_text[0] || !record ? s_display_text : record);
         ui_status_set_idle();
         break;
+    }
     case DISPLAY_SCENE_RECORDING:
         ui_status_set_recording(0);
         break;
@@ -2605,6 +2635,7 @@ static void app_event_task(void *arg)
             free(event.json);
             break;
         case APP_EVENT_BLE_CONNECTED:
+            ui_status_set_link(voice_ble_is_connected());
             s_battery_reported = false;
             s_handshake_window_open = true;
             if (s_handshake_timer) {
@@ -2621,6 +2652,7 @@ static void app_event_task(void *arg)
             }
             break;
         case APP_EVENT_BLE_DISCONNECTED:
+            ui_status_set_link(voice_ble_is_connected());
             s_ota_updating = false;
             s_battery_reported = false;
             s_handshake_window_open = false;
@@ -3023,7 +3055,7 @@ void app_main(void)
     }
 
     if (err == ESP_OK && !s_pairing_open) {
-        ui_status_set_advertising();
+        show_unlinked_screen();
     }
     ESP_LOGI(TAG, "Voice Stick booted (Protocol v%d)", VOICE_BLE_PROTOCOL_VERSION);
 
