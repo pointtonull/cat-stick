@@ -1,0 +1,12 @@
+menu "Voice Stick Wi-Fi"
+
+    config VOICE_STICK_WIFI_CONNECT_TIMEOUT_S
+        int "Give up joining a network after (seconds)"
+        range 5 120
+        default 20
+        help
+            One wifi.connect scans, joins the strongest stored network and
+            waits for an address. After this long without one the attempt is
+            "failed" and the radio is stopped (VoiceStick ADR-035).
+
+endmenu

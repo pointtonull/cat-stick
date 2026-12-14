@@ -557,6 +557,25 @@ Find my stick: the stick plays its loud `call` sound on a schedule, awake or in 
 - A find wake lights the screen only when the battery reads at or above `CONFIG_VOICE_STICK_FIND_SCREEN_MIN_PERCENT` (30). Below it, or when the battery cannot be read, the screen stays dark. A call while the stick is awake never touches the screen.
 - While the stick records, a call is skipped.
 
+#### 12. `wifi.get` / `wifi.set` / `wifi.connect` / `wifi.disconnect` *(fork)*
+
+Wi-Fi station (VoiceStick ADR-035). The radio is off until `wifi.connect`; nothing is uploaded or synced over it yet. Up to four networks are stored in NVS (namespace `vs_wifi`); a password is written by `wifi.set` and never returned.
+
+```json
+{"id": 60, "method": "wifi.set", "params": {"networks": [{"ssid": "home", "password": "…"}, {"ssid": "open cafe"}]}}
+{"id": 60, "result": {"state": "off", "internal_free": 118000, "internal_free_before": 118000, "max_networks": 4, "networks": ["home", "open cafe"]}}
+{"id": 61, "method": "wifi.connect"}
+{"id": 61, "result": {"state": "scanning", "internal_free": 117000, "internal_free_before": 118000, "max_networks": 4, "networks": ["home", "open cafe"]}}
+{"id": 62, "method": "wifi.get"}
+{"id": 62, "result": {"state": "connected", "ssid": "home", "rssi": -52, "ip": "192.168.1.9", "internal_free": 92000, "internal_free_before": 118000, "max_networks": 4, "networks": ["home", "open cafe"]}}
+```
+
+- `wifi.set` replaces the whole list; `{"networks": []}` clears it. A name is 1 to 32 bytes and a password is empty (an open network, the key may be left out) or 8 to 63 characters, else `invalid_params`; so are more than four networks, a repeated name and a missing `networks` array. It does not touch a connection that is up.
+- `wifi.connect` returns at once with `state` `scanning`. The stick scans every channel, joins the stored network it hears strongest (a name shared by several access points counts at its best one) and waits for an address, at most `CONFIG_VOICE_STICK_WIFI_CONNECT_TIMEOUT_S` seconds (20). It tries that one network only. With nothing stored it returns `invalid_params`; while scanning, connecting or connected it changes nothing.
+- `state` is `off`, `scanning`, `connecting`, `connected` or `failed`. `ssid` is the network being joined or joined; `rssi` (dBm) and `ip` (dotted quad) come only with `connected`; `reason` and `disconnect_reason` (the driver's code of the last disconnect, 0 when none) come only with `failed`. Reasons: `no_networks`, `no_network` (none stored was heard), `auth` (refused: a wrong password, or a failed handshake), `no_ap`, `refused` (another disconnect code), `timeout`, `lost` (a connection that was up ended), `driver`, `no_memory`.
+- A failed attempt stops the radio and frees the driver, as do `wifi.disconnect`, which returns at once, and deep sleep. A `failed` state is kept until the next `wifi.connect` or `wifi.disconnect`. There is no retry and no reconnect.
+- `internal_free` is the free internal heap in bytes now and `internal_free_before` what it was before the driver started, so the cost of the radio is their difference. Only 2.4 GHz networks are heard, and a hidden network is not found.
+
 ---
 
 ### Output peripherals
@@ -716,7 +735,7 @@ Replenishes downlink frame credits as the device drains its playback buffer:
 
 ### Runtime Reset & Deep Sleep
 
-- **Non-persistent runtime state**: NVS stores only `device_uuid`, BLE bonds/owner and the `settings.set` values. Active streams, display state, and connection parameters are strictly volatile.
+- **Non-persistent runtime state**: NVS stores only `device_uuid`, BLE bonds/owner, the `settings.set` values, the stored messages' counter and the `wifi.set` networks. Active streams, display state, and connection parameters are strictly volatile.
 - **Disconnect**: Firmware immediately stops all streams, powers off sensors/microphone, and resets display to default idle.
 - **Deep sleep**:
   - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage.

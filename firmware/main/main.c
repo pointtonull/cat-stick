@@ -34,6 +34,7 @@
 #include "store.h"
 #include "ui_status.h"
 #include "voice_ble.h"
+#include "wifi_link.h"
 
 static const char *TAG = "voice_stick";
 
@@ -1570,6 +1571,90 @@ static void handle_rpc_settings_set(bool has_id, double id_num, const cJSON *par
     send_rpc_result(has_id, id_num, settings_json());
 }
 
+/* wifi.get: the proof that Wi-Fi works (protocol section 12, VoiceStick ADR-035). Names only, never a password. */
+static cJSON *wifi_json(void)
+{
+    wifi_link_status_t st;
+    wifi_link_status(&st);
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddStringToObject(res, "state", wifi_link_state_name(st.state));
+    if (st.ssid[0]) {
+        cJSON_AddStringToObject(res, "ssid", st.ssid);
+    }
+    if (st.state == WIFI_LINK_CONNECTED) {
+        cJSON_AddNumberToObject(res, "rssi", st.rssi);
+        cJSON_AddStringToObject(res, "ip", st.ip);
+    }
+    if (st.state == WIFI_LINK_FAILED) {
+        cJSON_AddStringToObject(res, "reason", st.reason);
+        cJSON_AddNumberToObject(res, "disconnect_reason", st.disconnect_reason);
+    }
+    cJSON_AddNumberToObject(res, "internal_free", st.heap_now);
+    cJSON_AddNumberToObject(res, "internal_free_before", st.heap_before);
+    cJSON_AddNumberToObject(res, "max_networks", WIFI_MAX_NETWORKS);
+    char names[WIFI_MAX_NETWORKS][WIFI_SSID_MAX + 1];
+    const size_t n = wifi_link_network_names(names, WIFI_MAX_NETWORKS);
+    cJSON *list = cJSON_AddArrayToObject(res, "networks");
+    for (size_t i = 0; i < n; ++i) {
+        cJSON_AddItemToArray(list, cJSON_CreateString(names[i]));
+    }
+    return res;
+}
+
+/* wifi.set {"networks": [{"ssid", "password"}, ...]} replaces the stored list; [] clears it. */
+static void handle_rpc_wifi_set(bool has_id, double id_num, const cJSON *params)
+{
+    const cJSON *networks = cJSON_IsObject(params) ? cJSON_GetObjectItemCaseSensitive(params, "networks") : NULL;
+    if (!cJSON_IsArray(networks) || cJSON_GetArraySize(networks) > WIFI_MAX_NETWORKS) {
+        send_rpc_error(has_id, id_num, "invalid_params", "networks array of at most 4 required");
+        return;
+    }
+    wifi_network_t list[WIFI_MAX_NETWORKS] = {0};
+    size_t n = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, networks)
+    {
+        const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "ssid"));
+        const cJSON *pass_item = cJSON_GetObjectItemCaseSensitive(item, "password");
+        const char *pass = pass_item ? cJSON_GetStringValue(pass_item) : "";
+        if (!ssid || !pass || !wifi_credentials_valid(ssid, pass)) {
+            memset(list, 0, sizeof(list));
+            send_rpc_error(has_id, id_num, "invalid_params",
+                           "each network needs an ssid of 1-32 bytes and a password of 8-63 characters or none");
+            return;
+        }
+        snprintf(list[n].ssid, sizeof(list[n].ssid), "%s", ssid);
+        snprintf(list[n].password, sizeof(list[n].password), "%s", pass);
+        ++n;
+    }
+    esp_err_t err = wifi_link_set_networks(list, n);
+    memset(list, 0, sizeof(list));
+    if (err == ESP_ERR_INVALID_ARG) {
+        send_rpc_error(has_id, id_num, "invalid_params", "network names must be unique");
+        return;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi.set failed: %s", esp_err_to_name(err));
+        send_rpc_error(has_id, id_num, "internal", "networks not saved");
+        return;
+    }
+    ESP_LOGI(TAG, "wifi.set %u network(s)", (unsigned)n);
+    send_rpc_result(has_id, id_num, wifi_json());
+}
+
+static void handle_rpc_wifi_connect(bool has_id, double id_num)
+{
+    esp_err_t err = wifi_link_connect();
+    if (err == ESP_ERR_NOT_FOUND) {
+        send_rpc_error(has_id, id_num, "invalid_params", "no network stored: wifi.set first");
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi.connect failed: %s", esp_err_to_name(err));
+        send_rpc_error(has_id, id_num, "internal", "wifi did not start");
+    } else {
+        send_rpc_result(has_id, id_num, wifi_json());
+    }
+}
+
 static void handle_rpc_output_tone(double id_num, const cJSON *params)
 {
     sound_id_t id;
@@ -2283,6 +2368,15 @@ static void handle_control_rpc(const char *json)
         send_rpc_result(has_id, id_num, settings_json());
     } else if (strcmp(method, "settings.set") == 0) {
         handle_rpc_settings_set(has_id, id_num, params);
+    } else if (strcmp(method, "wifi.get") == 0) {
+        send_rpc_result(has_id, id_num, wifi_json());
+    } else if (strcmp(method, "wifi.set") == 0) {
+        handle_rpc_wifi_set(has_id, id_num, params);
+    } else if (strcmp(method, "wifi.connect") == 0) {
+        handle_rpc_wifi_connect(has_id, id_num);
+    } else if (strcmp(method, "wifi.disconnect") == 0) {
+        wifi_link_disconnect();
+        send_rpc_result(has_id, id_num, wifi_json());
     } else if (strcmp(method, "store.list") == 0) {
         handle_rpc_store_list(has_id, id_num, params);
     } else if (strcmp(method, "store.read") == 0) {
@@ -2533,6 +2627,7 @@ static void enter_deep_sleep(bool low_battery)
         return;
     }
 
+    wifi_link_shutdown(); /* the radio is not left on across deep sleep (ADR-035) */
     store_close_open(); /* a low-battery stop already committed it; this is the safety net */
     if (!low_battery) {
         /* After board_prepare_deep_sleep, which clears every wake source, and
