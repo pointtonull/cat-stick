@@ -2489,6 +2489,9 @@ static void enter_deep_sleep(bool low_battery)
     if (low_battery) {
         close_all_streams(true, "low_battery");
         stop_local_capture(true);
+        /* No call can follow this sleep (no timer is armed), and the USB wake that ends it would find the flag
+         * still set and start calling on the charger: whoever plugs the stick in has found it (ADR-034). */
+        find_stop("critical battery");
     }
 
     if (is_external_powered()) {
