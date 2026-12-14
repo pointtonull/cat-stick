@@ -318,7 +318,7 @@ static void begin(void)
     esp_err_t err = start_driver();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "driver start: %s", esp_err_to_name(err));
-        fail("driver", 0);
+        fail(err == ESP_ERR_NO_MEM ? "no_memory" : "driver", 0);
         return;
     }
     (void)esp_timer_start_once(s.timeout, (uint64_t)CONFIG_VOICE_STICK_WIFI_CONNECT_TIMEOUT_S * 1000000ULL);

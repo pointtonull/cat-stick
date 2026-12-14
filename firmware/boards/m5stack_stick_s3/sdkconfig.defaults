@@ -7,6 +7,14 @@ CONFIG_SPIRAM_USE_MALLOC=y
 # Wi-Fi and lwIP buffers go to PSRAM first, so a join costs little of the internal RAM NimBLE and the audio path need
 # (VoiceStick ADR-035).
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# The static receive buffers (1.6 KB each, DMA) stay in internal RAM, and that option raises their default to 16 and the
+# receive block-ack window to 16: with BLE and the audio path resident only 9 fitted (ESP_ERR_NO_MEM at the first
+# wifi.connect, 2026-12-14). 6 and 6 is the plain default; the window must not exceed the buffers. The two IRAM
+# optimisations give back about 27 KB of RAM for less throughput, which a voice-note sync does not need (ADR-035).
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_FONT_MONTSERRAT_10=y
 CONFIG_LV_FONT_MONTSERRAT_12=y
