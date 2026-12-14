@@ -28,6 +28,7 @@
 
 #include "audio_pipeline.h"
 #include "board.h"
+#include "find_policy.h"
 #include "settings.h"
 #include "sound.h"
 #include "store.h"
@@ -59,6 +60,12 @@ static const char *TAG = "voice_stick";
  * the host, then sleeps again (VoiceStick ADR-011). */
 #define SYNC_WAKE_INTERVAL_US ((uint64_t)CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S * 1000000ULL)
 #define SYNC_WAKE_ADVERTISE_US ((uint64_t)CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S * 1000000ULL)
+/* Find my stick (VoiceStick ADR-034): a call every FIND_PERIOD_US, awake or asleep, until a button is pressed or
+ * the host turns it off. A deep sleep between two calls lasts what is left of the period, never under 5 s. */
+#define FIND_PERIOD_US ((uint64_t)CONFIG_VOICE_STICK_FIND_PERIOD_S * 1000000ULL)
+#define FIND_WAKE_AWAKE_US ((uint64_t)CONFIG_VOICE_STICK_FIND_WAKE_AWAKE_S * 1000000ULL)
+#define FIND_SLEEP_MIN_US (5 * 1000000ULL)
+#define FIND_STATE_MAGIC 0x46494e44u /* "FIND" */
 
 typedef enum {
     AUDIO_TRIGGER_IMMEDIATE,
@@ -96,6 +103,7 @@ typedef enum {
     APP_EVENT_LOCAL_CAPTURE_CUT,
     APP_EVENT_WAKE_PRESS,
     APP_EVENT_OPTIONS_TIMEOUT,
+    APP_EVENT_FIND_CALL,
 } app_event_type_t;
 
 typedef struct {
@@ -269,6 +277,15 @@ typedef struct {
     uint8_t slept_low_battery;
 } boot_trace_t;
 static RTC_NOINIT_ATTR boot_trace_t s_boot_trace;
+/* Whether find my stick is on, kept in RTC memory like the boot trace so that a sleeping stick keeps calling: the
+ * flag is read before NVS is up, and a power loss or a power-on reset clears it (app_main). */
+typedef struct {
+    uint32_t magic;
+    uint32_t on;
+} find_state_t;
+static RTC_NOINIT_ATTR find_state_t s_find;
+static esp_timer_handle_t s_find_timer; /* the calls while awake; a deep sleep stops it, the wake timer takes over */
+static int64_t s_find_last_call_us;     /* esp_timer time of the last call, this boot */
 static esp_reset_reason_t s_reset_reason;
 static uint32_t s_wake_causes;
 /* Whether automatic light sleep is on: app_main turns it on, `debug.set` can turn it off until reboot. */
@@ -286,6 +303,13 @@ static void update_ble_link_speed(void);
 static void render_display_state(void);
 static void end_options(void);
 static void render_option(void);
+static void find_begin(void);
+static void find_stop(const char *why);
+
+static bool find_is_on(void)
+{
+    return s_find.magic == FIND_STATE_MAGIC && s_find.on == 1;
+}
 
 static uint64_t now_timestamp_ms(void)
 {
@@ -422,7 +446,8 @@ static void restart_deep_sleep_timer(void)
         !s_ota_updating && !s_store_read.active && !is_external_powered()) {
         uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
         if (!voice_ble_is_connected()) {
-            const uint64_t alone_us = s_sync_wake ? SYNC_WAKE_ADVERTISE_US : DISCONNECTED_SLEEP_TIMEOUT_US;
+            const uint64_t wake_us = find_is_on() ? FIND_WAKE_AWAKE_US : SYNC_WAKE_ADVERTISE_US;
+            const uint64_t alone_us = s_sync_wake ? wake_us : DISCONNECTED_SLEEP_TIMEOUT_US;
             if (alone_us < timeout_us) {
                 timeout_us = alone_us;
             }
@@ -1294,6 +1319,7 @@ static void handle_rpc_device_get_boot(bool has_id, double id_num)
     cJSON_AddNumberToObject(res, "uptime_ms", (double)(esp_timer_get_time() / 1000));
     cJSON_AddNumberToObject(res, "boots", s_boot_trace.boots);
     cJSON_AddNumberToObject(res, "last_reset", s_boot_trace.last_reset);
+    cJSON_AddBoolToObject(res, "find", find_is_on());
     cJSON *sleep = cJSON_AddObjectToObject(res, "last_sleep");
     cJSON_AddBoolToObject(sleep, "connected", s_boot_trace.slept_connected);
     cJSON_AddBoolToObject(sleep, "low_battery", s_boot_trace.slept_low_battery);
@@ -1556,6 +1582,30 @@ static void handle_rpc_output_tone(double id_num, const cJSON *params)
     } else {
         send_rpc_result(true, id_num, cJSON_CreateObject());
     }
+}
+
+/* find.set {on: bool} turns find my stick on or off (VoiceStick ADR-034); no params reads it. The result is {on}.
+ * On, the stick plays the call at once and every CONFIG_VOICE_STICK_FIND_PERIOD_S after, awake or in deep sleep,
+ * until a button is pressed or find.set turns it off. */
+static void handle_rpc_find_set(bool has_id, double id_num, const cJSON *params)
+{
+    const cJSON *on_item = params ? cJSON_GetObjectItemCaseSensitive(params, "on") : NULL;
+    if (on_item && !cJSON_IsBool(on_item)) {
+        send_rpc_error(has_id, id_num, "invalid_params", "on must be a boolean");
+        return;
+    }
+    if (cJSON_IsTrue(on_item) && !sound_available()) {
+        send_rpc_error(has_id, id_num, "unsupported", "board has no speaker");
+        return;
+    }
+    if (cJSON_IsTrue(on_item)) {
+        find_begin();
+    } else if (cJSON_IsFalse(on_item)) {
+        find_stop("host");
+    }
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "on", find_is_on());
+    send_rpc_result(has_id, id_num, res);
 }
 
 static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *params)
@@ -2227,6 +2277,8 @@ static void handle_control_rpc(const char *json)
         }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
+    } else if (strcmp(method, "find.set") == 0) {
+        handle_rpc_find_set(has_id, id_num, params);
     } else if (strcmp(method, "settings.get") == 0) {
         send_rpc_result(has_id, id_num, settings_json());
     } else if (strcmp(method, "settings.set") == 0) {
@@ -2252,6 +2304,9 @@ static void handle_button_event(const app_event_t *event)
     }
     const bool down = event->type == APP_EVENT_BUTTON_DOWN;
     const uint32_t bit = 1u << idx;
+    if (down && find_is_on()) {
+        find_stop("button"); /* the stick was found */
+    }
     if (idx == 0 && down) {
         /* note_activity() below lights the screen, so remember now whether this press found it resting. */
         s_primary_woke_screen = s_display_dimmed || s_sync_wake;
@@ -2339,26 +2394,85 @@ static void handle_button_event(const app_event_t *event)
     }
 }
 
-/* While the store holds a message, the timer wakes the stick to advertise
- * for the host (ADR-011); the front button wakes it as before. */
-static void arm_sync_wake(void)
+/* One call of find my stick: the loud call.wav, CONFIG_VOICE_STICK_FIND_CALL_REPEATS times, at full volume
+ * whatever the volume setting says (sound.c). Nothing plays while the microphone records. */
+static void find_call(void)
 {
-    /* A plain if, not #if: an option missing from sdkconfig fails the build. */
-    if (CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S == 0) {
+    s_find_last_call_us = esp_timer_get_time();
+    if (s_audio_stream.capturing || local_capture_busy()) {
+        ESP_LOGI(TAG, "find: call skipped, recording");
         return;
     }
-    store_status_t status;
-    if (store_status(&status) != STORE_OK || status.messages == 0) {
-        ESP_LOGI(TAG, "no sync wake: no message queued");
+    int queued = 0;
+    for (int i = 0; i < CONFIG_VOICE_STICK_FIND_CALL_REPEATS; ++i) {
+        if (sound_play(SOUND_CALL) == ESP_OK) {
+            queued++;
+        }
+    }
+    ESP_LOGI(TAG, "find: call x%d queued, battery %d%%", queued, s_battery_valid ? s_battery_percent : -1);
+}
+
+/* Turns find on, or carries it on after a wake: the first call now, the next ones every period while awake. A
+ * second call while it runs changes nothing. */
+static void find_begin(void)
+{
+    s_find.magic = FIND_STATE_MAGIC;
+    s_find.on = 1;
+    if (!s_find_timer || esp_timer_is_active(s_find_timer)) {
         return;
     }
-    const esp_err_t err = esp_sleep_enable_timer_wakeup(SYNC_WAKE_INTERVAL_US);
+    const esp_err_t err = esp_timer_start_periodic(s_find_timer, FIND_PERIOD_US);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "sync wake not armed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "find timer not started: %s", esp_err_to_name(err));
+    }
+    find_call();
+}
+
+static void find_stop(const char *why)
+{
+    if (!find_is_on()) {
         return;
     }
-    ESP_LOGI(TAG, "sync wake in %d s: %" PRIu32 " messages queued",
-             CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S, status.messages);
+    s_find.on = 0;
+    if (s_find_timer) {
+        (void)esp_timer_stop(s_find_timer);
+    }
+    ESP_LOGI(TAG, "find: off (%s)", why);
+}
+
+/* The one timer that wakes the stick from deep sleep: the sync wake while the store holds a message (ADR-011),
+ * the next call while find is on (ADR-034), whichever is sooner. The buttons wake it as before. Either wake
+ * advertises for the host with a dark screen (s_sync_wake); a find wake also calls. */
+static void arm_timer_wake(void)
+{
+    uint64_t wake_us = 0; /* 0: no timer */
+    /* A plain if, not #if: an option missing from sdkconfig fails the build. */
+    if (CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S != 0) {
+        store_status_t status;
+        if (store_status(&status) == STORE_OK && status.messages > 0) {
+            wake_us = SYNC_WAKE_INTERVAL_US;
+            ESP_LOGI(TAG, "sync wake due in %d s: %" PRIu32 " messages queued",
+                     CONFIG_VOICE_STICK_SYNC_WAKE_INTERVAL_S, status.messages);
+        } else {
+            ESP_LOGI(TAG, "no sync wake: no message queued");
+        }
+    }
+    if (find_is_on()) {
+        const uint64_t find_us =
+            find_sleep_us(esp_timer_get_time(), s_find_last_call_us, FIND_PERIOD_US, FIND_SLEEP_MIN_US);
+        if (wake_us == 0 || find_us < wake_us) {
+            wake_us = find_us;
+        }
+    }
+    if (wake_us == 0) {
+        return;
+    }
+    const esp_err_t err = esp_sleep_enable_timer_wakeup(wake_us);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "timer wake not armed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "timer wake in %" PRIu64 " ms (find %s)", wake_us / 1000, find_is_on() ? "on" : "off");
 }
 
 static void enter_deep_sleep(bool low_battery)
@@ -2420,7 +2534,7 @@ static void enter_deep_sleep(bool low_battery)
     if (!low_battery) {
         /* After board_prepare_deep_sleep, which clears every wake source, and
          * after the commit above, which can add a message. */
-        arm_sync_wake();
+        arm_timer_wake();
     }
     s_boot_trace.slept_connected = connected;
     s_boot_trace.slept_low_battery = low_battery;
@@ -2749,6 +2863,11 @@ static void app_event_task(void *arg)
         case APP_EVENT_WAKE_PRESS:
             handle_wake_press(event.button);
             break;
+        case APP_EVENT_FIND_CALL:
+            if (find_is_on()) {
+                find_call();
+            }
+            break;
         case APP_EVENT_OPTIONS_TIMEOUT:
             if (s_options_open) {
                 ESP_LOGI(TAG, "options: closed after the timeout");
@@ -2879,6 +2998,23 @@ static esp_err_t init_options_timer(void)
     return esp_timer_create(&timer_args, &s_options_timer);
 }
 
+static void find_timer_cb(void *arg)
+{
+    (void)arg;
+    queue_app_event(APP_EVENT_FIND_CALL);
+}
+
+/* Created, not started: find_begin starts it. */
+static esp_err_t init_find_timer(void)
+{
+    const esp_timer_create_args_t timer_args = {
+        .callback = find_timer_cb,
+        .name = "find",
+        .skip_unhandled_events = true,
+    };
+    return esp_timer_create(&timer_args, &s_find_timer);
+}
+
 static void battery_refresh_timer_cb(void *arg)
 {
     (void)arg;
@@ -2986,6 +3122,16 @@ void app_main(void)
              " last sleep: connected=%u low_battery=%u after %" PRIu32 " s",
              s_reset_reason, wake_causes, s_boot_trace.boots, s_boot_trace.last_reset,
              s_boot_trace.slept_connected, s_boot_trace.slept_low_battery, s_boot_trace.slept_uptime_s);
+    /* Find my stick (ADR-034): RTC memory is garbage after a power loss, and a power-on reset (the stick was switched
+     * on by hand) or a button wake means the stick was found. */
+    if (s_find.magic != FIND_STATE_MAGIC || s_find.on > 1 || s_reset_reason == ESP_RST_POWERON) {
+        s_find.magic = FIND_STATE_MAGIC;
+        s_find.on = 0;
+    }
+    if (find_is_on() && (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) != 0) {
+        s_find.on = 0;
+        ESP_LOGI(TAG, "find: off (a button woke the stick)");
+    }
     /* A button wins over the timer when both fired. */
     s_sync_wake = (wake_causes & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0 &&
                   (wake_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) == 0;
@@ -2999,13 +3145,15 @@ void app_main(void)
         if (ui_status_set_brightness(0) == ESP_OK) {
             s_display_dimmed = true;
         }
-        ESP_LOGI(TAG, "sync wake: screen dark, advertising for %d s without a host",
-                 CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S);
+        ESP_LOGI(TAG, "%s wake: screen dark, advertising for %d s without a host",
+                 find_is_on() ? "find" : "sync",
+                 find_is_on() ? CONFIG_VOICE_STICK_FIND_WAKE_AWAKE_S : CONFIG_VOICE_STICK_SYNC_WAKE_ADVERTISE_S);
     }
     ESP_ERROR_CHECK(init_inactivity_timer());
     ESP_ERROR_CHECK(init_handshake_timer());
     ESP_ERROR_CHECK(init_deep_sleep_timer());
     ESP_ERROR_CHECK(init_options_timer());
+    ESP_ERROR_CHECK(init_find_timer());
     note_activity();
     voice_ble_set_connection_callback(ble_connection_cb);
     voice_ble_set_pairing_callback(ble_pairing_cb);
@@ -3060,6 +3208,21 @@ void app_main(void)
     ESP_LOGI(TAG, "Voice Stick booted (Protocol v%d)", VOICE_BLE_PROTOCOL_VERSION);
 
     update_battery_status();
+    if (find_is_on()) {
+        /* The screen was left dark above (a find wake) or is lit as on any boot; it lights only on a find wake
+         * with a battery that is known and at or above the limit. Below it, or unread, it stays dark. */
+        const bool dark = find_screen_dark(s_battery_valid, s_battery_percent,
+                                           CONFIG_VOICE_STICK_FIND_SCREEN_MIN_PERCENT);
+        if (s_sync_wake && !dark && ui_status_set_brightness(DISPLAY_ACTIVE_BRIGHTNESS) == ESP_OK) {
+            s_display_dimmed = false;
+            ui_status_set_idle_dimmed(false);
+        } else if (!s_sync_wake && dark && !is_external_powered() && ui_status_set_brightness(0) == ESP_OK) {
+            s_display_dimmed = true; /* a reset in the middle of a find, on a low battery */
+        }
+        ESP_LOGI(TAG, "find: on at boot, battery %d%%, screen %s", s_battery_valid ? s_battery_percent : -1,
+                 s_display_dimmed ? "dark" : "lit");
+        find_begin();
+    }
     ESP_ERROR_CHECK(init_battery_refresh_timer());
     ESP_ERROR_CHECK(board_power_events_init(power_event_cb));
 

@@ -36,6 +36,41 @@ menu "Voice Stick"
             long without a host connected. A connected host gets the normal
             timeout, and a running store.read holds it off.
 
+    config VOICE_STICK_FIND_PERIOD_S
+        int "Time between two calls of find my stick (seconds)"
+        range 10 600
+        default 30
+        help
+            With find on (find.set, VoiceStick ADR-034) the stick calls this
+            often, awake or asleep, until a button is pressed or the host turns
+            find off. Asleep it wakes from deep sleep for each call, so the
+            battery pays for every one.
+
+    config VOICE_STICK_FIND_CALL_REPEATS
+        int "Times call.wav plays in one call of find my stick"
+        range 1 6
+        default 3
+        help
+            One call.wav lasts about half a second. Played at the loudest
+            volume the stick allows, whatever the volume setting says.
+
+    config VOICE_STICK_FIND_WAKE_AWAKE_S
+        int "Time a find wake stays up with no host (seconds)"
+        range 5 120
+        default 10
+        help
+            After the call, the stick advertises for this long so the host can
+            connect and turn find off, then sleeps until the next call.
+
+    config VOICE_STICK_FIND_SCREEN_MIN_PERCENT
+        int "Battery below which a find wake keeps the screen dark (percent)"
+        range 0 100
+        default 30
+        help
+            At or above it a find wake lights the screen so the stick can be
+            seen as well as heard. Below it, or when the battery cannot be
+            read, the screen stays dark.
+
     config VOICE_STICK_HOLD_MS
         int "How long primary is held before a local recording starts (milliseconds)"
         range 200 2000

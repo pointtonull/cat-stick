@@ -100,6 +100,12 @@ static bool is_loop_pass(sound_id_t id)
     return (int)id == atomic_load(&s_loop_id) && loop_live();
 }
 
+/* The call is find my stick (VoiceStick ADR-034): it plays at the loudest volume, even with the setting at 0. */
+static int volume_for(sound_id_t id)
+{
+    return id == SOUND_CALL ? SOUND_VOLUME_MAX : atomic_load(&s_volume);
+}
+
 static esp_err_t write_silence(uint32_t ms, size_t *written)
 {
     size_t left = (size_t)ms * SAMPLES_PER_MS;
@@ -165,12 +171,16 @@ static bool next_sound(sound_id_t *id, TickType_t wait)
 static void sound_task(void *arg)
 {
     (void)arg;
+    sound_id_t carried = WAKE_MARKER; /* a queued sound that needs another volume waits for the next session */
     for (;;) {
         sound_id_t id;
-        if (!next_sound(&id, portMAX_DELAY)) {
+        if (carried != WAKE_MARKER) {
+            id = carried;
+            carried = WAKE_MARKER;
+        } else if (!next_sound(&id, portMAX_DELAY)) {
             continue;
         }
-        const int volume = atomic_load(&s_volume);
+        const int volume = volume_for(id);
         if (volume <= 0) {
             atomic_store(&s_loop_wanted, false);
             ESP_LOGI(TAG, "%s skipped: volume 0", k_sounds[id].name);
@@ -214,6 +224,10 @@ static void sound_task(void *arg)
             }
             previous = id;
             if (!next_sound(&id, 0)) {
+                break;
+            }
+            if (volume_for(id) != volume) {
+                carried = id;
                 break;
             }
         }

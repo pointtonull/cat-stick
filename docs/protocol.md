@@ -511,8 +511,10 @@ How this run started and how the previous one ended, so a host can tell after a 
 ```json
 {"id": 40, "method": "device.get_boot"}
 {"id": 40, "result": {"reset_reason": 8, "wakeup_causes": 16, "uptime_ms": 81234, "boots": 12, "last_reset": 1,
-                      "last_sleep": {"connected": false, "low_battery": false, "uptime_s": 64}}}
+                      "find": false, "last_sleep": {"connected": false, "low_battery": false, "uptime_s": 64}}}
 ```
+
+- `find` is whether find my stick is on (`find.set`, section 11).
 
 - `reset_reason` is ESP-IDF's `esp_reset_reason_t` for this run (1 power-on, 3 software, 4 panic, 5 interrupt watchdog, 6 task watchdog, 8 deep sleep, 9 brownout, 11 USB, 14 power glitch). `wakeup_causes` is the `esp_sleep_get_wakeup_causes()` bit mask (16 the timer, 8 an EXT1 button, 1 not a wake from deep sleep).
 - `boots`, `last_reset` and `last_sleep` live in RTC memory: they survive deep sleep and resets, and start again from zero after a power loss. `last_reset` is the last reset reason that was not a wake from deep sleep; `last_sleep` describes the most recent deep sleep: whether a host link was up when it began, whether it was the low-battery sleep, and the uptime before it.
@@ -538,6 +540,22 @@ Changes power and link settings to compare link stability without a rebuild. All
   - `link acl in` and `link acl out`: the last 32 ACL packets each way, as `ms after link-up:ATT opcode` (`+` a continuation fragment, `cN` a non-ATT channel, `!rc` a failed send).
   - `link writes`: the last 32 control writes that reached the GATT layer, in ms after link-up.
   - `link pools`: every NimBLE memory pool as `name blocks/free/min free`, the minimum since boot.
+
+#### 11. `find.set` *(fork)*
+
+Find my stick: the stick plays its loud `call` sound on a schedule, awake or in deep sleep, until it is found. A sleeping stick cannot be reached, so the host turns find on while it is connected and the stick carries on by itself. Needs a speaker.
+
+```json
+{"id": 50, "method": "find.set", "params": {"on": true}}
+{"id": 50, "result": {"on": true}}
+```
+
+- `on` (boolean) turns it on or off. Without params the method only reads the state. A wrong type returns `invalid_params`, and `on: true` on a board with no speaker returns `unsupported`. Turning it on while it is on changes nothing.
+- On, the stick plays the call at once and again every `CONFIG_VOICE_STICK_FIND_PERIOD_S` seconds (30), `CONFIG_VOICE_STICK_FIND_CALL_REPEATS` times each (3, about half a second per repeat). The call plays at the loudest volume, whatever the `volume` setting says, even 0.
+- Asleep, the stick wakes from deep sleep for each call (the timer is the sooner of the find call and a queued message's sync wake), advertises for `CONFIG_VOICE_STICK_FIND_WAKE_AWAKE_S` seconds (10) so the host can connect, then sleeps again. A stick on USB power never sleeps and calls from an awake timer.
+- A press of any button turns it off, as does a wake by a button, a power-on reset and a power loss. Nothing else does, so a connected host that wants it off sends `find.set {"on": false}`. The state lives in RTC memory, so it survives deep sleep and a watchdog or panic reset (the stick keeps calling after one), not a power loss.
+- A find wake lights the screen only when the battery reads at or above `CONFIG_VOICE_STICK_FIND_SCREEN_MIN_PERCENT` (30). Below it, or when the battery cannot be read, the screen stays dark. A call while the stick is awake never touches the screen. A critical battery ends the schedule: the stick then sleeps until USB is connected, as always.
+- While the stick records, a call is skipped.
 
 ---
 
@@ -567,7 +585,7 @@ Direct output and NOP ownership are independent. Desktop voice clients map their
 
 #### Tones *(fork)*
 
-Boards with a speaker (the StickS3: ES8311 codec and AW8737 amplifier) advertise `"outputs":{"tone":{"names":[...]}}` in `device.get_info` and play a built-in sound on request. The sounds are short recordings embedded in the firmware (`components/sound/clips/`), not synthesised tones. The names are `dictation_started`, `dictation_finished`, `dictation_failed`, `sync_started`, `sync_complete`, `sync_failed`, `wake`, `refusal`, `setting`, `call`, `link` and `transfer_runs`. The firmware plays most of them itself: the dictation sounds around a local recording, `refusal` when the store is full, `wake` when a button wake starts no recording, `setting` when `settings.set` changes a value, `link` when the host connects or goes away, and `sync_started`, `sync_complete`, `sync_failed` and a looping `transfer_runs` around `store.read`; `call` only on request. `output.set` plays one pass of any of them. Sounds play at the `volume` setting, queue (up to 8) behind one already playing and can sound during a recording, except that the firmware keeps its own `link` and `setting` sounds and the `transfer_runs` loop out of one.
+Boards with a speaker (the StickS3: ES8311 codec and AW8737 amplifier) advertise `"outputs":{"tone":{"names":[...]}}` in `device.get_info` and play a built-in sound on request. The sounds are short recordings embedded in the firmware (`components/sound/clips/`), not synthesised tones. The names are `dictation_started`, `dictation_finished`, `dictation_failed`, `sync_started`, `sync_complete`, `sync_failed`, `wake`, `refusal`, `setting`, `call`, `link` and `transfer_runs`. The firmware plays most of them itself: the dictation sounds around a local recording, `refusal` when the store is full, `wake` when a button wake starts no recording, `setting` when `settings.set` changes a value, `link` when the host connects or goes away, and `sync_started`, `sync_complete`, `sync_failed` and a looping `transfer_runs` around `store.read`; `call` on request, and repeatedly while find my stick is on (`find.set`). `output.set` plays one pass of any of them. Sounds play at the `volume` setting (`call` always at the loudest volume, and the amplifier is opened again when a queued sound needs another volume), queue (up to 8) behind one already playing and can sound during a recording, except that the firmware keeps its own `link` and `setting` sounds and the `transfer_runs` loop out of one.
 
 ```json
 {"id":23,"method":"output.set","params":{"kind":"tone","name":"sync_complete"}}
